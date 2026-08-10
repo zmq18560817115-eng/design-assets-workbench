@@ -10,7 +10,7 @@ export default function RequirementsPage() {
   return <div>
     <div className="flex items-end justify-between">
       <div><div className="text-xs uppercase tracking-[.2em] text-gray-400">Business requirements</div><h1 className="mt-2 text-3xl font-bold">业务需求</h1></div>
-      <Link href="/requirements/new" className="rounded-xl bg-ink px-5 py-3 text-sm text-white">创建需求</Link>
+      <div className="flex gap-3"><Link href="/requirements/import" className="rounded-xl border border-line bg-white px-5 py-3 text-sm">导入飞书表格</Link><Link href="/requirements/new" className="rounded-xl bg-ink px-5 py-3 text-sm text-white">创建需求</Link></div>
     </div>
     {error && <p className="mt-5 text-red-500">{error}</p>}
     <div className="mt-6 space-y-3">{items.map((item)=>

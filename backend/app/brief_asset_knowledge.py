@@ -1,0 +1,372 @@
+"""Strict brief-to-case links, spreadsheet import, and dynamic project knowledge."""
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import hashlib
+import io
+import json
+import re
+import zipfile
+from typing import Any
+from xml.etree import ElementTree as ET
+
+from sqlalchemy.orm import Session
+
+from . import crud, models
+
+
+RELATION_TYPES = {"selected_reference", "final_output", "revision_before", "rejected"}
+VERIFICATION_STATUSES = {"pending", "verified", "rejected"}
+IMPORT_FIELDS = [
+    "requirement_key", "title", "project_name", "brief_source",
+    "product_category", "product_name", "channel", "content_purpose",
+    "page_role", "raw_requirement", "canvas_ratio", "business_priority",
+    "case_id", "image_filename", "image_sha256", "relation_type",
+    "sequence_index", "adoption_status", "adoption_reason", "reviewer",
+]
+
+
+def _json(value: str | None, default: Any) -> Any:
+    try:
+        return json.loads(value or "")
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return default
+
+
+def _xlsx_rows(content: bytes) -> list[dict[str, str]]:
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        shared: list[str] = []
+        if "xl/sharedStrings.xml" in archive.namelist():
+            root = ET.fromstring(archive.read("xl/sharedStrings.xml"))
+            shared = ["".join(node.itertext()) for node in root]
+        sheet_name = "xl/worksheets/sheet1.xml"
+        if sheet_name not in archive.namelist():
+            raise ValueError("Excel缺少第一个工作表")
+        root = ET.fromstring(archive.read(sheet_name))
+        ns = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+        matrix: list[list[str]] = []
+        for row in root.findall(".//m:sheetData/m:row", ns):
+            values: dict[int, str] = {}
+            for cell in row.findall("m:c", ns):
+                ref = cell.attrib.get("r", "A1")
+                letters = re.match(r"[A-Z]+", ref)
+                column = 0
+                for char in letters.group(0) if letters else "A":
+                    column = column * 26 + ord(char) - 64
+                kind = cell.attrib.get("t")
+                value_node = cell.find("m:v", ns)
+                inline = cell.find("m:is", ns)
+                value = "" if value_node is None else (value_node.text or "")
+                if kind == "s" and value:
+                    value = shared[int(value)]
+                elif kind == "inlineStr" and inline is not None:
+                    value = "".join(inline.itertext())
+                values[column - 1] = value.strip()
+            width = max(values, default=-1) + 1
+            matrix.append([values.get(index, "") for index in range(width)])
+    if not matrix:
+        return []
+    headers = [value.strip() for value in matrix[0]]
+    return [
+        {headers[index]: value for index, value in enumerate(row) if index < len(headers) and headers[index]}
+        for row in matrix[1:] if any(value.strip() for value in row)
+    ]
+
+
+def parse_spreadsheet(filename: str, content: bytes) -> list[dict[str, str]]:
+    suffix = filename.lower().rsplit(".", 1)[-1]
+    if suffix == "csv":
+        text = content.decode("utf-8-sig")
+        return [{str(k).strip(): str(v or "").strip() for k, v in row.items()} for row in csv.DictReader(io.StringIO(text))]
+    if suffix == "xlsx":
+        return _xlsx_rows(content)
+    raise ValueError("仅支持.xlsx或.csv文件")
+
+
+def _mapped(row: dict[str, str], mapping: dict[str, str]) -> dict[str, str]:
+    return {field: str(row.get(mapping.get(field, field), "") or "").strip() for field in IMPORT_FIELDS}
+
+
+def _requirement_key(requirement: models.BusinessRequirement) -> str:
+    payload = _json(requirement.brief_source, {})
+    return str(payload.get("requirement_key") or "") if isinstance(payload, dict) else ""
+
+
+def _find_requirement(db: Session, key: str) -> models.BusinessRequirement | None:
+    if not key:
+        return None
+    return next((row for row in db.query(models.BusinessRequirement).all() if _requirement_key(row) == key), None)
+
+
+def _find_case(db: Session, row: dict[str, str]) -> tuple[models.Case | None, str]:
+    if row["case_id"]:
+        try:
+            case = db.get(models.Case, int(row["case_id"]))
+        except ValueError:
+            return None, "Case ID格式错误"
+        return (case, "") if case else (None, "Case ID不存在")
+    query = db.query(models.Case).join(models.Image, models.Image.id == models.Case.image_id)
+    if row["image_sha256"]:
+        matches = query.filter(models.Image.original_sha256 == row["image_sha256"]).all()
+    elif row["image_filename"]:
+        matches = query.filter(models.Image.filename == row["image_filename"]).all()
+    else:
+        return None, "未提供Case ID、精确文件名或SHA"
+    if len(matches) != 1:
+        return None, "无法唯一精确匹配图片" if matches else "无法匹配图片"
+    return matches[0], ""
+
+
+def preview_import(
+    db: Session, filename: str, content: bytes, mapping: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    raw_rows = parse_spreadsheet(filename, content)
+    mapping = mapping or {}
+    file_sha = hashlib.sha256(content).hexdigest()
+    rows, counts = [], {"new_requirements": 0, "duplicate_requirements": 0, "new_links": 0, "duplicate_links": 0, "missing": 0, "conflicts": 0, "unmatched_images": 0}
+    seen_keys: set[str] = set()
+    for index, raw in enumerate(raw_rows, 2):
+        row = _mapped(raw, mapping)
+        errors: list[str] = []
+        warnings: list[str] = []
+        key = row["requirement_key"]
+        if not key or not row["title"]:
+            errors.append("缺少requirement_key或title")
+            counts["missing"] += 1
+        if key in seen_keys:
+            errors.append("文件内requirement_key重复")
+            counts["conflicts"] += 1
+        seen_keys.add(key)
+        requirement = _find_requirement(db, key)
+        counts["duplicate_requirements" if requirement else "new_requirements"] += 1
+        if requirement:
+            conflict_fields = []
+            for field in ("title", "product_category", "product_name", "channel", "content_purpose", "page_role", "canvas_ratio", "business_priority"):
+                incoming = row.get(field, "")
+                current = str(getattr(requirement, field, "") or "")
+                if incoming and current and incoming != current:
+                    conflict_fields.append(field)
+            if conflict_fields:
+                errors.append(f"已有需求字段冲突：{','.join(conflict_fields)}")
+                counts["conflicts"] += 1
+        case = None
+        relation_requested = bool(row["relation_type"] or row["case_id"] or row["image_filename"] or row["image_sha256"])
+        if relation_requested:
+            if row["relation_type"] not in RELATION_TYPES:
+                errors.append("relation_type不合法")
+                counts["conflicts"] += 1
+            case, case_error = _find_case(db, row)
+            if case_error:
+                errors.append(case_error)
+                counts["unmatched_images"] += 1
+            if case and row["relation_type"] == "final_output" and case.image.source_type != "company_published":
+                errors.append("final_output必须是company_published")
+                counts["conflicts"] += 1
+            if requirement and case and row["relation_type"] in RELATION_TYPES:
+                duplicate = db.query(models.BusinessRequirementCaseLink).filter_by(
+                    requirement_id=requirement.id, case_id=case.id, relation_type=row["relation_type"]
+                ).first()
+                counts["duplicate_links" if duplicate else "new_links"] += 1
+            elif case:
+                counts["new_links"] += 1
+        if row["project_name"]:
+            projects = db.query(models.Project).filter(models.Project.name == row["project_name"]).all()
+            if len(projects) > 1:
+                errors.append("项目名称存在多个精确匹配")
+                counts["conflicts"] += 1
+        rows.append({"row_number": index, "values": row, "requirement_id": requirement.id if requirement else None, "case_id": case.id if case else None, "errors": errors, "warnings": warnings, "status": "blocked" if errors else "ready"})
+    source_columns = list(raw_rows[0].keys()) if raw_rows else []
+    return {"filename": filename, "file_sha256": file_sha, "source_columns": source_columns, "row_count": len(rows), "counts": counts, "has_blocking_errors": any(row["errors"] for row in rows), "rows": rows}
+
+
+def _event(db: Session, requirement_id: int, action: str, reviewer: str, changed: list[str], notes: str) -> None:
+    db.add(models.BusinessRequirementReviewEvent(
+        requirement_id=requirement_id, action=action, previous_state="unchanged",
+        new_state="unchanged", changed_fields_json=json.dumps(changed, ensure_ascii=False),
+        reviewer=reviewer or "导入待确认", notes=notes,
+    ))
+
+
+def execute_import(db: Session, filename: str, content: bytes, mapping: dict[str, str] | None = None) -> dict[str, Any]:
+    preview = preview_import(db, filename, content, mapping)
+    if preview["has_blocking_errors"]:
+        raise ValueError("导入存在严重错误，请先修正Dry-run结果")
+    created_requirements = created_links = created_events = 0
+    try:
+        for item in preview["rows"]:
+            row = item["values"]
+            requirement = _find_requirement(db, row["requirement_key"])
+            if not requirement:
+                project = None
+                if row["project_name"]:
+                    project = db.query(models.Project).filter_by(name=row["project_name"]).one_or_none()
+                    if not project:
+                        project = models.Project(name=row["project_name"], description="由真实Brief导入", status="active")
+                        db.add(project)
+                        db.flush()
+                source = json.dumps({"requirement_key": row["requirement_key"], "brief_source": row["brief_source"], "url": row["brief_source"] if row["brief_source"].startswith(("http://", "https://")) else "", "source_file": filename, "source_file_sha256": preview["file_sha256"]}, ensure_ascii=False)
+                requirement = models.BusinessRequirement(
+                    project_id=project.id if project else None, title=row["title"],
+                    brief_source=source, product_category=row["product_category"],
+                    product_name=row["product_name"], channel=row["channel"],
+                    content_purpose=row["content_purpose"], page_role=row["page_role"],
+                    raw_requirement=row["raw_requirement"], request_text=row["raw_requirement"],
+                    canvas_ratio=row["canvas_ratio"], business_priority=row["business_priority"],
+                    reviewer=row["reviewer"], status="draft",
+                )
+                db.add(requirement)
+                db.flush()
+                _event(db, requirement.id, "spreadsheet_import_draft", row["reviewer"], ["brief_source"], f"来源文件SHA256：{preview['file_sha256']}")
+                created_requirements += 1
+                created_events += 1
+            case, _ = _find_case(db, row)
+            if case and row["relation_type"]:
+                link = db.query(models.BusinessRequirementCaseLink).filter_by(
+                    requirement_id=requirement.id, case_id=case.id,
+                    relation_type=row["relation_type"],
+                ).first()
+                if not link:
+                    link = models.BusinessRequirementCaseLink(
+                        requirement_id=requirement.id, case_id=case.id,
+                        relation_type=row["relation_type"], page_role=row["page_role"],
+                        sequence_index=int(row["sequence_index"]) if row["sequence_index"] else None,
+                        adoption_status=row["adoption_status"] or "pending",
+                        adoption_reason=row["adoption_reason"], reviewer=row["reviewer"],
+                        source_ref=f"spreadsheet:{preview['file_sha256']}:row:{item['row_number']}",
+                        verification_status="pending",
+                    )
+                    db.add(link)
+                    _event(db, requirement.id, "case_link_created", row["reviewer"], ["case_link"], f"Case {case.id}，关系 {row['relation_type']}")
+                    created_links += 1
+                    created_events += 1
+        db.commit()
+        return {"created_requirements": created_requirements, "created_links": created_links, "created_events": created_events, "idempotent": created_requirements == created_links == created_events == 0}
+    except Exception:
+        db.rollback()
+        raise
+
+
+def serialize_link(link: models.BusinessRequirementCaseLink) -> dict[str, Any]:
+    return {column.name: getattr(link, column.name) for column in link.__table__.columns}
+
+
+def create_link(db: Session, requirement_id: int, case_id: int, values: dict[str, Any]) -> models.BusinessRequirementCaseLink:
+    requirement = db.get(models.BusinessRequirement, requirement_id)
+    case = db.get(models.Case, case_id)
+    if not requirement or not case:
+        raise ValueError("需求或案例不存在")
+    relation_type = str(values.get("relation_type") or "")
+    if relation_type not in RELATION_TYPES:
+        raise ValueError("relation_type不合法")
+    if relation_type == "final_output" and case.image.source_type != "company_published":
+        raise ValueError("最终发布图片必须为company_published")
+    existing = db.query(models.BusinessRequirementCaseLink).filter_by(
+        requirement_id=requirement_id, case_id=case_id, relation_type=relation_type
+    ).first()
+    if existing:
+        return existing
+    link = models.BusinessRequirementCaseLink(
+        requirement_id=requirement_id, case_id=case_id, relation_type=relation_type,
+        page_role=str(values.get("page_role") or case.page_role or ""),
+        sequence_index=values.get("sequence_index"), adoption_status=str(values.get("adoption_status") or "pending"),
+        adoption_reason=str(values.get("adoption_reason") or ""), reviewer=str(values.get("reviewer") or ""),
+        source_ref=str(values.get("source_ref") or "manual"), verification_status="pending",
+    )
+    db.add(link)
+    db.flush()
+    _event(db, requirement_id, "case_link_created", link.reviewer, ["case_link"], f"Case {case_id}，关系 {relation_type}")
+    db.commit()
+    db.refresh(link)
+    return link
+
+
+def verify_link(db: Session, link: models.BusinessRequirementCaseLink, values: dict[str, Any]) -> models.BusinessRequirementCaseLink:
+    case = db.get(models.Case, link.case_id)
+    reviewer = str(values.get("reviewer") or "").strip()
+    confirmations = values.get("confirmations") or {}
+    required_checks = {"brief_image_match", "page_role", "sequence", "adoption_status", "adoption_reason"}
+    if not reviewer or not required_checks.issubset({key for key, value in confirmations.items() if value}):
+        raise ValueError("必须完成人工对应、页面角色、顺序、采用状态和采用原因确认")
+    page_role = str(values.get("page_role") or link.page_role or "").strip()
+    sequence_index = values.get("sequence_index", link.sequence_index)
+    adoption_status = str(values.get("adoption_status") or link.adoption_status or "").strip()
+    adoption_reason = str(values.get("adoption_reason") or link.adoption_reason or "").strip()
+    if not page_role or sequence_index is None or not adoption_status or not adoption_reason:
+        raise ValueError("关系字段仍不完整")
+    if link.relation_type == "final_output" and case.image.source_type != "company_published":
+        raise ValueError("最终发布图片必须为company_published")
+    if (
+        link.verification_status == "verified"
+        and link.reviewer == reviewer
+        and link.page_role == page_role
+        and link.sequence_index == sequence_index
+        and link.adoption_status == adoption_status
+        and link.adoption_reason == adoption_reason
+    ):
+        return link
+    previous = link.verification_status
+    link.page_role = page_role
+    link.sequence_index = sequence_index
+    link.adoption_status = adoption_status
+    link.adoption_reason = adoption_reason
+    link.reviewer = reviewer
+    link.verification_status = "verified"
+    link.verified_at = dt.datetime.utcnow()
+    _event(db, link.requirement_id, "case_link_verified", reviewer, ["verification_status", "page_role", "sequence_index", "adoption_status", "adoption_reason"], f"{previous} → verified，Case {link.case_id}")
+    db.commit()
+    db.refresh(link)
+    return link
+
+
+def project_knowledge(db: Session, project_id: int) -> dict[str, Any]:
+    project = db.get(models.Project, project_id)
+    if not project:
+        raise ValueError("项目不存在")
+    requirements = db.query(models.BusinessRequirement).filter_by(project_id=project_id).order_by(models.BusinessRequirement.id).all()
+    requirement_ids = [row.id for row in requirements]
+    links = [] if not requirement_ids else db.query(models.BusinessRequirementCaseLink).filter(
+        models.BusinessRequirementCaseLink.requirement_id.in_(requirement_ids),
+        models.BusinessRequirementCaseLink.verification_status == "verified",
+    ).order_by(models.BusinessRequirementCaseLink.sequence_index, models.BusinessRequirementCaseLink.id).all()
+    cases = []
+    for link in links:
+        case = db.get(models.Case, link.case_id)
+        blueprint = db.query(models.LayoutBlueprint).filter_by(case_id=case.id, review_status="verified").order_by(models.LayoutBlueprint.version.desc(), models.LayoutBlueprint.id.desc()).first()
+        context = db.query(models.CaseBusinessContext).filter_by(case_id=case.id, confirmation_status="verified").first()
+        review = db.query(models.CaseReview).filter_by(case_id=case.id).order_by(models.CaseReview.id.desc()).first()
+        case_data = crud.serialize_case(case)
+        case_data["image"] = {
+            "id": case.image.id,
+            "url": case.image.url,
+            "filename": case.image.filename,
+            "source_type": case.image.source_type,
+            "original_sha256": case.image.original_sha256,
+        } if case.image else None
+        case_data["tags"] = [{"id": tag.id, "name": tag.name, "category": tag.category} for tag in case.tags]
+        cases.append({"link": serialize_link(link), "case": case_data, "blueprint": {"id": blueprint.id, "version": blueprint.version, "reading_flow": blueprint.reading_flow, "information_density": blueprint.information_density, "module_count": blueprint.module_count} if blueprint else None, "context": {"content_purpose": context.content_purpose, "channel": context.channel, "page_role": context.page_role, "evidence_strength": context.evidence_strength, "reviewer": context.reviewer} if context else None, "keep_methods": _json(review.keep_reasons, []) if review else [], "avoid_issues": _json(review.avoid_reasons, []) if review else []})
+    published = [row for row in cases if row["link"]["relation_type"] == "final_output"]
+    return {
+        "project": {"id": project.id, "name": project.name, "description": project.description},
+        "requirements": [crud.serialize_business_requirement(row) for row in requirements],
+        "published_cases": published,
+        "case_relations": cases,
+    }
+
+
+def knowledge_markdown(data: dict[str, Any]) -> str:
+    project = data["project"]
+    lines = ["---", f"项目ID: {project['id']}", f"项目名称: {json.dumps(project['name'], ensure_ascii=False)}", f"需求ID: {json.dumps([row['id'] for row in data['requirements']], ensure_ascii=False)}", f"案例ID: {json.dumps([row['case']['id'] for row in data['published_cases']], ensure_ascii=False)}", "---", "", f"# {project['name']}", "", "## 真实业务需求"]
+    for requirement in data["requirements"]:
+        lines += [f"### {requirement['title']}", requirement.get("raw_requirement") or "待补充", f"- 产品：{requirement.get('product_name') or '待补充'}", f"- 渠道：{requirement.get('channel') or '待补充'}", f"- 内容用途：{requirement.get('content_purpose') or '待补充'}", ""]
+    lines.append("## 最终发布图片")
+    for row in data["published_cases"]:
+        case, link = row["case"], row["link"]
+        lines += [f"### {link['sequence_index']}. {case['name']}", f"![{case['name']}]({case['image']['url']})" if case.get("image") else "图片：待补充", f"- Case ID：{case['id']}", f"- 页面角色：{link['page_role'] or '待补充'}", f"- 采用原因：{link['adoption_reason'] or '待补充'}", f"- 审核人：{link['reviewer'] or '待补充'}", f"- 蓝图：{json.dumps(row['blueprint'], ensure_ascii=False) if row['blueprint'] else '待补充'}", f"- 业务上下文：{json.dumps(row['context'], ensure_ascii=False) if row['context'] else '待补充'}", f"- 可保留方法：{'、'.join(row['keep_methods']) if row['keep_methods'] else '待补充'}", f"- 应避免问题：{'、'.join(row['avoid_issues']) if row['avoid_issues'] else '待补充'}", ""]
+    lines.append("## 参考与修改关系")
+    other_relations = [row for row in data.get("case_relations", []) if row["link"]["relation_type"] != "final_output"]
+    if not other_relations:
+        lines.append("待补充")
+    for row in other_relations:
+        lines.append(f"- {row['link']['relation_type']}：Case {row['case']['id']}，{row['link']['adoption_reason'] or '待补充'}")
+    return "\n".join(lines)

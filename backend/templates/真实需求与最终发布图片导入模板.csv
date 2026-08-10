@@ -1,0 +1,2 @@
+requirement_key,title,project_name,brief_source,product_category,product_name,channel,content_purpose,page_role,raw_requirement,canvas_ratio,business_priority,case_id,image_filename,image_sha256,relation_type,sequence_index,adoption_status,adoption_reason,reviewer
+需求唯一编号,需求标题,现有项目精确名称,飞书链接或来源,产品品类,产品名称,投放渠道,内容用途,页面角色,原始需求全文,3:4,T1,,最终图片精确文件名,,final_output,1,adopted,实际采用原因,审核人

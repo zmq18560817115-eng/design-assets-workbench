@@ -4,6 +4,7 @@ export const designerNavigation = [
   { href: "/", label: "工作台" },
   { href: "/requirements", label: "业务需求" },
   { href: "/company-cases", label: "公司案例" },
+  { href: "/projects", label: "项目知识" },
 ];
 
 export const adminNavigation = [

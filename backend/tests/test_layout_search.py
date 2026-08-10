@@ -1134,7 +1134,18 @@ class LayoutSearchTest(unittest.TestCase):
             self.db.query(models.LayoutSearchFeedback).filter_by(search_run_id=run.id).count(),
             1,
         )
+        self.assertEqual(first.json()["created_links"], 1)
+        self.assertEqual(second.json()["created_links"], 0)
+        self.assertEqual(
+            self.db.query(models.BusinessRequirementCaseLink).filter_by(
+                requirement_id=requirement.id, case_id=case.id,
+                relation_type="selected_reference",
+            ).count(),
+            1,
+        )
         self.db.query(models.LayoutSearchFeedback).filter_by(search_run_id=run.id).delete()
+        self.db.query(models.BusinessRequirementCaseLink).filter_by(requirement_id=requirement.id).delete()
+        self.db.query(models.BusinessRequirementReviewEvent).filter_by(requirement_id=requirement.id).delete()
         self.db.query(models.LayoutSearchRun).filter_by(requirement_id=requirement.id).delete()
         self.db.query(models.CaseBusinessContext).filter_by(case_id=case.id).delete()
         self.db.query(models.LayoutBlueprint).filter_by(case_id=case.id).delete()

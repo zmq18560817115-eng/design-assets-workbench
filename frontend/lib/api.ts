@@ -360,6 +360,60 @@ export interface BusinessRequirement extends BusinessRequirementCreate {
   updated_at: string;
 }
 
+export interface RequirementCaseLink {
+  id: number;
+  requirement_id: number;
+  case_id: number;
+  relation_type: "selected_reference" | "final_output" | "revision_before" | "rejected";
+  page_role: string;
+  sequence_index: number | null;
+  adoption_status: string;
+  adoption_reason: string;
+  reviewer: string;
+  source_ref: string;
+  verification_status: "pending" | "verified" | "rejected";
+  verified_at: string | null;
+}
+
+export interface ProjectKnowledge {
+  project: { id: number; name: string; description: string };
+  requirements: BusinessRequirement[];
+  published_cases: Array<{
+    link: RequirementCaseLink;
+    case: CaseOut;
+    blueprint: Record<string, unknown> | null;
+    context: Record<string, unknown> | null;
+    keep_methods: string[];
+    avoid_issues: string[];
+  }>;
+  case_relations: Array<{
+    link: RequirementCaseLink;
+    case: CaseOut;
+    blueprint: Record<string, unknown> | null;
+    context: Record<string, unknown> | null;
+    keep_methods: string[];
+    avoid_issues: string[];
+  }>;
+}
+
+export interface BriefImportPreview {
+  filename: string;
+  file_sha256: string;
+  source_columns: string[];
+  row_count: number;
+  counts: Record<string, number>;
+  has_blocking_errors: boolean;
+  rows: Array<{
+    row_number: number;
+    values: Record<string, string>;
+    requirement_id: number | null;
+    case_id: number | null;
+    errors: string[];
+    warnings: string[];
+    status: "ready" | "blocked";
+  }>;
+}
+
 export interface SearchCaseContext {
   id: number; case_id: number; case_name: string; product_category: string;
   source_type: string; project_id: number | null; image_id: number; image_url: string;
@@ -770,6 +824,34 @@ export const api = {
     fetch("/api/business-requirements", { cache: "no-store" }).then((r) =>
       j<BusinessRequirement[]>(r)
     ),
+  previewRequirementImport: (file: File, mapping: Record<string, string> = {}) => {
+    const body = new FormData();
+    body.append("file", file);
+    body.append("mapping_json", JSON.stringify(mapping));
+    return fetch("/api/business-requirement-links/import/preview", { method: "POST", body })
+      .then((r) => j<BriefImportPreview>(r));
+  },
+  executeRequirementImport: (file: File, mapping: Record<string, string> = {}) => {
+    const body = new FormData();
+    body.append("file", file);
+    body.append("mapping_json", JSON.stringify(mapping));
+    return fetch("/api/business-requirement-links/import/execute", { method: "POST", body })
+      .then((r) => j<{ created_requirements: number; created_links: number; created_events: number; idempotent: boolean }>(r));
+  },
+  requirementCaseLinks: (requirementId: number | string) =>
+    fetch(`/api/business-requirements/${requirementId}/case-links`, { cache: "no-store" })
+      .then((r) => j<RequirementCaseLink[]>(r)),
+  createRequirementCaseLink: (requirementId: number | string, payload: Record<string, unknown>) =>
+    fetch(`/api/business-requirements/${requirementId}/case-links`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+    }).then((r) => j<RequirementCaseLink>(r)),
+  verifyRequirementCaseLink: (linkId: number, payload: Record<string, unknown>) =>
+    fetch(`/api/business-requirement-case-links/${linkId}/verify`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+    }).then((r) => j<RequirementCaseLink>(r)),
+  projectKnowledge: (projectId: number | string) =>
+    fetch(`/api/projects/${projectId}/knowledge`, { cache: "no-store" })
+      .then((r) => j<ProjectKnowledge>(r)),
   businessRequirement: (id: number | string) =>
     fetch(`/api/business-requirements/${id}`, { cache: "no-store" }).then((r) =>
       j<BusinessRequirement>(r)

@@ -49,6 +49,7 @@ from .real_search_acceptance_routes import (
     router as real_search_acceptance_router,
 )
 from .pattern_gap_review_routes import router as pattern_gap_review_router
+from .brief_asset_knowledge_routes import router as brief_asset_knowledge_router
 from .schemas import (
     AnalysisResult,
     BusinessRequirementCreate,
@@ -120,6 +121,7 @@ app.include_router(case_business_context_router)
 app.include_router(real_search_acceptance_router)
 app.include_router(real_search_holdout_router)
 app.include_router(pattern_gap_review_router)
+app.include_router(brief_asset_knowledge_router)
 
 # 静态托管上传的图片
 app.mount("/uploads", StaticFiles(directory=str(config.UPLOAD_DIR)), name="uploads")

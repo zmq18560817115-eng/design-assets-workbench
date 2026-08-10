@@ -1033,6 +1033,42 @@ class BusinessRequirementReviewEvent(Base):
     created_at = Column(DateTime, default=dt.datetime.utcnow, nullable=False, index=True)
 
 
+class BusinessRequirementCaseLink(Base):
+    """Auditable relation between a real brief and an existing company case."""
+
+    __tablename__ = "business_requirement_case_links"
+    __table_args__ = (
+        UniqueConstraint(
+            "requirement_id", "case_id", "relation_type",
+            name="uq_business_requirement_case_relation",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    requirement_id = Column(
+        Integer, ForeignKey("business_requirements.id", ondelete="RESTRICT"),
+        nullable=False, index=True,
+    )
+    case_id = Column(
+        Integer, ForeignKey("cases.id", ondelete="RESTRICT"),
+        nullable=False, index=True,
+    )
+    relation_type = Column(String, nullable=False, index=True)
+    page_role = Column(String, default="", index=True)
+    sequence_index = Column(Integer, nullable=True, index=True)
+    adoption_status = Column(String, default="pending", index=True)
+    adoption_reason = Column(Text, default="")
+    reviewer = Column(String, default="", index=True)
+    source_ref = Column(Text, default="")
+    verification_status = Column(String, default="pending", nullable=False, index=True)
+    verified_at = Column(DateTime, nullable=True, index=True)
+    created_at = Column(DateTime, default=dt.datetime.utcnow, nullable=False, index=True)
+    updated_at = Column(
+        DateTime, default=dt.datetime.utcnow, onupdate=dt.datetime.utcnow,
+        nullable=False,
+    )
+
+
 class CaseBusinessContext(Base):
     """Human-confirmable business context for one searchable company case."""
 

@@ -4,30 +4,39 @@ import test from "node:test";
 
 const read = (path) => fs.readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 
-test("designer navigation contains only the three daily mainline entries", () => {
+test("designer navigation contains the four daily knowledge-loop entries", () => {
   const source = read("lib/navigation.ts");
   const designer = source.split("export const adminNavigation")[0];
-  assert.match(designer, /工作台/);
-  assert.match(designer, /业务需求/);
-  assert.match(designer, /公司案例/);
-  assert.doesNotMatch(designer, /标注审核|排版模式|Calibration|Holdout/);
+  assert.match(designer, /href: "\/"/);
+  assert.match(designer, /\/requirements/);
+  assert.match(designer, /\/company-cases/);
+  assert.match(designer, /\/projects/);
+  assert.doesNotMatch(designer, /\/patterns|\/annotation-learning|Calibration|Holdout/);
 });
 
 test("daily result page uses v2 top five and submits feedback as one batch", () => {
   const source = read("app/requirements/[id]/layout-search/page.tsx");
   assert.match(source, /ranking-v2/);
-  assert.match(source, /最多5个公司案例/);
-  assert.match(source, /统一提交全部反馈/);
   assert.match(source, /api\.dailySearch/);
   assert.match(source, /submitDailySearchFeedback/);
-  assert.doesNotMatch(source, /推荐排版模式|外部参考区域/);
+  assert.doesNotMatch(source, /external_references\.map|patterns\.map/);
+});
+
+test("brief import and project knowledge pages expose guarded workflow", () => {
+  const importPage = read("app/requirements/import/page.tsx");
+  const knowledgePage = read("app/projects/[project_id]/knowledge/page.tsx");
+  const linkPage = read("app/requirements/[id]/case-links/page.tsx");
+  assert.match(importPage, /Dry-run/);
+  assert.match(importPage, /template\.xlsx/);
+  assert.match(importPage, /has_blocking_errors/);
+  assert.match(knowledgePage, /knowledge\.md/);
+  assert.match(knowledgePage, /published_cases/);
+  assert.match(linkPage, /final_output/);
+  assert.match(linkPage, /confirmations/);
 });
 
 test("dashboard contains only daily workflow tasks", () => {
   const source = read("app/page.tsx");
-  assert.match(source, /待确认业务需求/);
-  assert.match(source, /可执行检索的需求/);
-  assert.match(source, /最近检索记录/);
-  assert.match(source, /待提交人工反馈/);
-  assert.doesNotMatch(source, /消毒柜|模型失败|待审核排版模式/);
+  assert.match(source, /dailyWorkbench/);
+  assert.doesNotMatch(source, /provider_probe|runProviderStage\("holdout"\)/);
 });

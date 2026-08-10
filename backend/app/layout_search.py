@@ -869,11 +869,56 @@ def submit_daily_feedback(
             )
             for item in decisions
         ]
+        created_links = 0
+        requirement = db.get(models.BusinessRequirement, run.requirement_id)
+        if not requirement:
+            raise ValueError("业务需求不存在")
+        for item in decisions:
+            relevance = str(item["relevance"])
+            if relevance not in {"relevant", "irrelevant"}:
+                continue
+            relation_type = "selected_reference" if relevance == "relevant" else "rejected"
+            case_id = int(item["result_id"])
+            link = db.query(models.BusinessRequirementCaseLink).filter_by(
+                requirement_id=run.requirement_id,
+                case_id=case_id,
+                relation_type=relation_type,
+            ).first()
+            if link:
+                continue
+            link = models.BusinessRequirementCaseLink(
+                requirement_id=run.requirement_id,
+                case_id=case_id,
+                relation_type=relation_type,
+                adoption_status="selected" if relevance == "relevant" else "not_adopted",
+                adoption_reason=str(item.get("notes") or (
+                    "设计师采用为参考" if relevance == "relevant" else "设计师判断不适合"
+                )),
+                reviewer=reviewer.strip(),
+                source_ref=f"daily-search-run:{run.id}",
+                verification_status="pending",
+            )
+            db.add(link)
+            db.add(models.BusinessRequirementReviewEvent(
+                requirement_id=run.requirement_id,
+                action="case_link_created_from_daily_feedback",
+                previous_state="none",
+                new_state="pending",
+                changed_fields_json=json.dumps(["case_link"], ensure_ascii=False),
+                reviewer=reviewer.strip(),
+                notes=f"Case {case_id}，关系 {relation_type}，来源检索运行 {run.id}",
+            ))
+            created_links += 1
         db.commit()
         after = db.query(models.LayoutSearchFeedback).filter_by(
             search_run_id=run.id, reviewer=reviewer.strip()
         ).count()
-        return {"created": after - before, "total": len(rows), "idempotent": after == before}
+        return {
+            "created": after - before,
+            "total": len(rows),
+            "created_links": created_links,
+            "idempotent": after == before and created_links == 0,
+        }
     except Exception:
         db.rollback()
         raise

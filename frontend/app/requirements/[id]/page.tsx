@@ -208,7 +208,7 @@ export default function RequirementDetailPage() {
           <div className="mt-5 rounded-2xl bg-emerald-50 p-5">
             <p className="font-semibold text-emerald-800">✓ 这条需求已经确认</p>
             <p className="mt-1 text-emerald-800">下一步由系统推荐公司案例，再由设计师选择适合的参考。</p>
-            <Link href={`/requirements/${id}/layout-search`} className="mt-4 inline-flex rounded-xl bg-emerald-700 px-6 py-3 font-semibold text-white">进入公司案例推荐 →</Link>
+            <div className="mt-4 flex flex-wrap gap-3"><Link href={`/requirements/${id}/layout-search`} className="inline-flex rounded-xl bg-emerald-700 px-6 py-3 font-semibold text-white">进入公司案例推荐 →</Link><Link href={`/requirements/${id}/case-links`} className="inline-flex rounded-xl border border-emerald-700 px-6 py-3 font-semibold text-emerald-800">管理参考与最终发布图片</Link></div>
           </div>
         ) : missing.length ? (
           <div className="mt-5 rounded-2xl bg-amber-50 p-5">
