@@ -479,6 +479,23 @@ export interface RealSearchAcceptanceDataset {
   }>;
 }
 
+export interface RealSearchHoldoutDataset {
+  dataset_version: string;
+  name: string;
+  scoring_version: string;
+  holdout_executed: boolean;
+  holdout_read: boolean;
+  pattern_search_enabled: false;
+  pattern_pause_reason: string;
+  human_answer_count: number;
+  tasks: Array<{
+    requirement: Pick<BusinessRequirement, "id" | "title" | "raw_requirement" | "product_category" | "content_purpose" | "page_role" | "required_modules_json" | "forbidden_modules_json">;
+    search_run_id: number;
+    cases: Array<Pick<RealSearchAcceptanceResult, "id" | "name" | "rank" | "image_url" | "product_category" | "content_purpose" | "page_role" | "match_reasons"> & { deduction_reasons: string[] }>;
+    feedback_count: number;
+  }>;
+}
+
 export interface LayoutDirection extends LayoutBlueprintInput {
   id: number;
   requirement_id: number;
@@ -817,6 +834,14 @@ export const api = {
   }).then((r) => j<{ id: number }>(r)),
   submitRealSearchAcceptance: (version: string, payload: { reviewer: string; decisions: AcceptanceDecision[] }) =>
     fetch(`/api/layout-search/acceptance/${encodeURIComponent(version)}/submit`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+    }).then((r) => j<{ created: number; total: number; idempotent: boolean }>(r)),
+  realSearchHoldout: (version: string) =>
+    fetch(`/api/layout-search/holdout/${encodeURIComponent(version)}`, { cache: "no-store" }).then((r) =>
+      j<RealSearchHoldoutDataset>(r)
+    ),
+  submitRealSearchHoldout: (version: string, payload: { reviewer: string; decisions: AcceptanceDecision[] }) =>
+    fetch(`/api/layout-search/holdout/${encodeURIComponent(version)}/submit`, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
     }).then((r) => j<{ created: number; total: number; idempotent: boolean }>(r)),
   layoutSearchEvaluation: (datasetVersion = "") =>
