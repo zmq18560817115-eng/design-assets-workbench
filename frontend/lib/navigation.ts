@@ -2,13 +2,13 @@ export type WorkbenchRole = "designer" | "admin";
 
 export const designerNavigation = [
   { href: "/", label: "工作台" },
-  { href: "/assets", label: "素材中心" },
-  { href: "/annotation-learning", label: "标注审核" },
-  { href: "/patterns", label: "排版知识" },
-  { href: "/requirements", label: "业务检索" },
+  { href: "/requirements", label: "业务需求" },
+  { href: "/company-cases", label: "公司案例" },
 ];
 
 export const adminNavigation = [
+  { href: "/annotation-learning", label: "标注审核" },
+  { href: "/patterns", label: "排版模式" },
   { href: "/admin/analysis-evaluation", label: "AI拆解校准" },
   { href: "/admin/provider-availability", label: "模型服务诊断" },
   { href: "/layout-search/evaluation", label: "业务检索验收" },

@@ -2,216 +2,152 @@
 
 import Link from "next/link";
 import { useParams } from "next/navigation";
-import { useEffect, useState } from "react";
-import { Card, Tag } from "@/components/ui";
-import {
-  api,
-  BusinessRequirement,
-  LayoutSearchResponse,
-  LayoutSearchResult,
-} from "@/lib/api";
+import { useEffect, useMemo, useState } from "react";
+import { api, BusinessRequirement, CaseOut, LayoutSearchResponse, LayoutSearchResult } from "@/lib/api";
 
-const scoreLabels: Record<string, string> = {
-  business_scene: "业务场景",
-  required_modules: "必需模块",
-  layout_structure: "画布结构",
-  information_density: "信息密度",
-  visual_style: "视觉风格",
-  verification: "人工验证",
+type Decision = "relevant" | "partially_relevant" | "irrelevant";
+type Draft = Record<number, { relevance: Decision; notes: string }>;
+
+const labels: Record<Decision, string> = {
+  relevant: "采用参考",
+  irrelevant: "不适合",
+  partially_relevant: "不确定",
 };
-
-function ResultCard({
-  item,
-  runId,
-  reviewer,
-  onMessage,
-}: {
-  item: LayoutSearchResult;
-  runId: number;
-  reviewer: string;
-  onMessage: (value: string) => void;
-}) {
-  async function feedback(
-    relevance: "relevant" | "partially_relevant" | "irrelevant"
-  ) {
-    const resultType = item.result_type;
-    if (resultType === "external_reference") {
-      onMessage("外部参考不进入公司业务验收反馈。");
-      return;
-    }
-    if (!reviewer.trim()) {
-      onMessage("请先填写反馈人。");
-      return;
-    }
-    try {
-      await api.addLayoutSearchFeedback(runId, {
-        result_type: resultType,
-        result_id: item.id,
-        rank: item.rank,
-        relevance,
-        reviewer: reviewer.trim(),
-      });
-      onMessage(`已记录“${item.name}”的相关性反馈。`);
-    } catch (error) {
-      onMessage(error instanceof Error ? error.message : "反馈保存失败");
-    }
-  }
-
-  return (
-    <Card>
-      <div className="flex items-start justify-between gap-4">
-        <div>
-          <div className="text-xs text-gray-400">
-            #{item.rank} · {item.result_type === "pattern" ? "排版模式" : "真实案例"}
-          </div>
-          <h3 className="mt-1 font-semibold">{item.name}</h3>
-        </div>
-        <div className="text-3xl font-bold text-accent">{item.total_score}</div>
-      </div>
-      <div className="mt-4 grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">
-        {Object.entries(item.score_breakdown).map(([key, value]) => (
-          <div key={key} className="rounded-lg bg-canvas p-2">
-            <div className="text-gray-400">{scoreLabels[key] || key}</div>
-            <div className="mt-1 font-semibold">{value}</div>
-          </div>
-        ))}
-      </div>
-      <div className="mt-4 flex flex-wrap gap-2">
-        {item.match_reasons.map((value) => <Tag key={value}>{value}</Tag>)}
-      </div>
-      <div className="mt-4 grid gap-3 text-xs md:grid-cols-2">
-        <div><span className="text-gray-400">已匹配必需模块：</span>{item.matched_required_modules.join("、") || "无明确要求"}</div>
-        <div><span className="text-gray-400">缺失模块：</span>{item.missing_required_modules.join("、") || "无"}</div>
-        <div><span className="text-gray-400">可复用：</span>{item.reusable_modules.join("、") || "无"}</div>
-        <div><span className="text-gray-400">状态：</span>{item.review_status}</div>
-      </div>
-      {item.adaptation_needed.length > 0 && (
-        <div className="mt-3 rounded-lg bg-amber-50 p-3 text-xs">
-          适配建议：{item.adaptation_needed.join("；")}
-        </div>
-      )}
-      {item.risks.length > 0 && (
-        <div className="mt-3 rounded-lg bg-rose-50 p-3 text-xs text-rose-700">
-          风险：{item.risks.join("；")}
-        </div>
-      )}
-      <div className="mt-3 text-xs text-gray-400">
-        来源案例 {item.source_case_ids.join("、") || "无"} · 蓝图 {item.source_blueprint_ids.join("、") || "无"}
-        {item.related_pattern_ids.length > 0 && ` · 关联模式 ${item.related_pattern_ids.join("、")}`}
-      </div>
-      {item.acceptance_eligible ? (
-        <div className="mt-4 grid grid-cols-3 gap-2">
-          <button onClick={() => feedback("relevant")} className="rounded-lg bg-emerald-600 px-2 py-2 text-xs text-white">相关</button>
-          <button onClick={() => feedback("partially_relevant")} className="rounded-lg border border-amber-300 px-2 py-2 text-xs">部分相关</button>
-          <button onClick={() => feedback("irrelevant")} className="rounded-lg border border-rose-200 px-2 py-2 text-xs text-rose-600">不相关</button>
-        </div>
-      ) : (
-        <div className="mt-4 rounded-lg bg-canvas p-3 text-xs text-gray-500">
-          外部参考仅供补充查看，不进入公司评分和真实验收。
-        </div>
-      )}
-    </Card>
-  );
-}
 
 export default function RequirementLayoutSearchPage() {
   const { id } = useParams<{ id: string }>();
   const [requirement, setRequirement] = useState<BusinessRequirement | null>(null);
   const [result, setResult] = useState<LayoutSearchResponse | null>(null);
+  const [details, setDetails] = useState<Record<number, CaseOut>>({});
   const [reviewer, setReviewer] = useState("");
+  const [draft, setDraft] = useState<Draft>({});
   const [message, setMessage] = useState("");
   const [loading, setLoading] = useState(false);
+  const storageKey = `daily-search-draft:${id}`;
+
+  async function show(value: LayoutSearchResponse) {
+    setResult(value);
+    const rows = await Promise.all(value.cases.map(async (item) => {
+      try { return await api.case(item.id); } catch { return null; }
+    }));
+    setDetails(Object.fromEntries(rows.filter(Boolean).map((row) => [(row as CaseOut).id, row as CaseOut])));
+    if (value.feedback?.length) {
+      setDraft(Object.fromEntries(value.feedback.map((item) => [item.result_id, { relevance: item.relevance, notes: item.notes || "" }])));
+      setReviewer(value.feedback[0].reviewer);
+    }
+  }
 
   useEffect(() => {
-    api.businessRequirement(id).then(setRequirement).catch((error) => setMessage(error.message));
-    api.latestRequirementLayoutSearch(id).then(setResult).catch(() => undefined);
-  }, [id]);
+    api.businessRequirement(id).then((value) => {
+      setRequirement(value);
+      setReviewer(value.reviewer || "");
+    }).catch((error) => setMessage(error.message));
+    const saved = window.localStorage.getItem(storageKey);
+    if (saved) {
+      try {
+        const parsed = JSON.parse(saved) as { reviewer?: string; draft?: Draft };
+        if (parsed.reviewer) setReviewer(parsed.reviewer);
+        if (parsed.draft) setDraft(parsed.draft);
+      } catch { /* ignore an invalid local draft */ }
+    }
+    api.latestDailySearch(id).then(show).catch(() => undefined);
+  }, [id, storageKey]);
 
-  async function search(reanalyzeReference = false) {
+  useEffect(() => {
+    window.localStorage.setItem(storageKey, JSON.stringify({ reviewer, draft }));
+  }, [draft, reviewer, storageKey]);
+
+  async function search() {
     setLoading(true);
     setMessage("");
     try {
-      const value = await api.searchRequirementLayouts(id, {
-        pattern_limit: 10,
-        case_limit: 20,
-        include_unverified: false,
-        reanalyze_reference: reanalyzeReference,
-      });
-      setResult(value);
-      setMessage(`检索完成：${value.patterns.length} 个模式、${value.cases.length} 个案例。`);
+      const value = await api.dailySearch(id);
+      await show(value);
+      setMessage(value.cases.length ? `已找到 ${value.cases.length} 个公司案例。` : "暂无合适公司案例。" );
     } catch (error) {
-      setMessage(error instanceof Error ? error.message : "检索失败");
+      setMessage(error instanceof Error ? error.message : "案例检索失败");
     } finally {
       setLoading(false);
     }
   }
 
-  if (!requirement) return <p>{message || "加载中…"}</p>;
-  const groups = [
-    ["推荐排版模式", result?.patterns || []],
-    ["推荐真实案例", result?.cases || []],
-    ["外部参考（不参与公司评分）", result?.external_references || []],
-    ["被约束排除的结果", result?.excluded_results || []],
-  ] as const;
+  const completed = Object.keys(draft).filter((key) => result?.cases.some((item) => item.id === Number(key))).length;
+  const allDone = Boolean(result?.cases.length) && completed === result?.cases.length && Boolean(reviewer.trim());
+  const submitted = useMemo(() => Boolean(result?.feedback?.length), [result]);
 
-  return (
-    <div>
-      <div className="flex flex-wrap items-end justify-between gap-4">
-        <div>
-          <div className="text-xs uppercase tracking-[.2em] text-accent">P3 layout retrieval</div>
-          <h1 className="mt-2 text-3xl font-bold">{requirement.title}</h1>
-          <p className="mt-2 text-sm text-gray-500">基于已确认模式和真实案例的可解释检索，不使用公司偏好权重。</p>
-        </div>
-        <div className="flex gap-2">
-          {requirement.reference_image_path && (
-            <button onClick={() => search(true)} disabled={loading} className="rounded-xl border border-line px-4 py-3 text-sm">重新分析参考图</button>
-          )}
-          <button onClick={() => search(false)} disabled={loading} className="rounded-xl bg-ink px-5 py-3 text-sm text-white">
-            {loading ? "检索中…" : "查找排版参考"}
-          </button>
-        </div>
+  async function submit() {
+    if (!result || !allDone) return;
+    setLoading(true);
+    try {
+      const response = await api.submitDailySearchFeedback(result.search_run_id, {
+        reviewer: reviewer.trim(),
+        decisions: result.cases.map((item) => ({
+          result_id: item.id,
+          rank: item.rank,
+          relevance: draft[item.id].relevance,
+          notes: draft[item.id].notes,
+        })),
+      });
+      window.localStorage.removeItem(storageKey);
+      setResult({ ...result, feedback: result.cases.map((item) => ({
+        result_type: "case", result_id: item.id, rank: item.rank,
+        relevance: draft[item.id].relevance, reviewer: reviewer.trim(), notes: draft[item.id].notes,
+      })) });
+      setMessage(response.idempotent ? "反馈已经提交，本次没有重复写入。" : "全部反馈已提交。" );
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : "反馈提交失败");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  if (!requirement) return <p>{message || "正在读取需求…"}</p>;
+
+  return <div className="mx-auto max-w-6xl space-y-6 pb-28">
+    <header className="rounded-3xl bg-white p-7 shadow-sm">
+      <p className="text-sm font-semibold text-accent">公司案例检索 · ranking-v2</p>
+      <div className="mt-2 flex flex-wrap items-start justify-between gap-4">
+        <div><h1 className="text-3xl font-bold">{requirement.title}</h1><p className="mt-2 text-gray-600">查看最多5个公司案例，完成判断后统一提交。</p></div>
+        <Link href={`/requirements/${id}`} className="rounded-xl border border-line px-4 py-2.5">返回业务需求</Link>
       </div>
-
-      <Card className="mt-6">
-        <div className="grid gap-3 text-sm md:grid-cols-3">
-          <div>产品品类：{requirement.product_category || "未限制"}</div>
-          <div>渠道：{requirement.channel || "未限制"}</div>
-          <div>内容目的：{requirement.content_purpose || "未限制"}</div>
-          <div>画布比例：{requirement.canvas_ratio || "未限制"}</div>
-          <div>信息密度：{requirement.information_density || "未限制"}</div>
-          <div>必需模块：{requirement.required_modules_json.join("、") || "无"}</div>
-          <div>禁止模块：{requirement.forbidden_modules_json.join("、") || "无"}</div>
-          <div className="md:col-span-2">
-            参考图片：
-            {requirement.reference_image_path ? (
-              <a className="text-accent" href={requirement.reference_image_path} target="_blank">查看原图</a>
-            ) : "无"}
-          </div>
-        </div>
-      </Card>
-
-      <div className="mt-5 grid gap-3 md:grid-cols-[1fr_auto]">
-        <input value={reviewer} onChange={(event) => setReviewer(event.target.value)} placeholder="反馈人（标记相关性前必填）" className="rounded-xl border border-line bg-white px-4 py-3 text-sm" />
-        {result && <div className="rounded-xl bg-canvas px-4 py-3 text-xs text-gray-500">运行 #{result.search_run_id} · {result.scoring_version} · {result.search_summary.elapsed_ms}ms</div>}
+      <div className="mt-5 grid gap-3 sm:grid-cols-4">
+        <Summary label="产品品类" value={requirement.product_category} />
+        <Summary label="内容用途" value={requirement.content_purpose} />
+        <Summary label="页面角色" value={requirement.page_role || "未填写"} />
+        <Summary label="判断进度" value={`${completed}/${result?.cases.length || 0}`} />
       </div>
-      {message && <p className="mt-4 rounded-xl bg-amber-50 p-3 text-sm">{message}</p>}
+      {!result && <button onClick={search} disabled={loading || requirement.status !== "confirmed"} className="mt-6 rounded-xl bg-ink px-6 py-3 font-semibold text-white disabled:opacity-40">{loading ? "正在检索…" : "查找公司案例"}</button>}
+      {requirement.status !== "confirmed" && <p className="mt-3 text-amber-800">需求确认后才能检索。</p>}
+      {message && <p className="mt-4 rounded-xl bg-amber-50 p-3 text-sm text-amber-900">{message}</p>}
+    </header>
 
-      {result && groups.map(([title, items]) => (
-        <section key={title} className="mt-8">
-          <div className="flex items-center justify-between">
-            <h2 className="text-xl font-semibold">{title}</h2>
-            <span className="text-sm text-gray-400">{items.length} 项</span>
-          </div>
-          <div className="mt-4 grid gap-4 xl:grid-cols-2">
-            {items.map((item) => (
-              <ResultCard key={`${item.result_type}-${item.id}`} item={item} runId={result.search_run_id} reviewer={reviewer} onMessage={setMessage} />
-            ))}
-            {items.length === 0 && <p className="text-sm text-gray-400">暂无结果。</p>}
-          </div>
-        </section>
-      ))}
+    {result?.cases.map((item) => <CaseRecommendation key={item.id} item={item} detail={details[item.id]} value={draft[item.id]} disabled={submitted} onChange={(value) => setDraft((current) => ({ ...current, [item.id]: value }))} />)}
 
-      <div className="mt-8"><Link href={`/requirements/${id}`} className="text-sm text-accent">返回需求详情</Link></div>
-    </div>
-  );
+    {result && result.cases.length === 0 && <div className="rounded-3xl bg-white p-12 text-center"><h2 className="text-2xl font-bold">暂无合适公司案例</h2><p className="mt-2 text-gray-600">系统已排除跨品类、非公司成品和不符合禁止项的结果。</p></div>}
+
+    {result && result.cases.length > 0 && <div className="sticky bottom-4 rounded-2xl border border-line bg-white/95 p-5 shadow-xl backdrop-blur">
+      <div className="flex flex-wrap items-end gap-4">
+        <label className="min-w-64 flex-1 font-semibold">审核人<input className="field mt-2" value={reviewer} disabled={submitted} onChange={(event) => setReviewer(event.target.value)} placeholder="填写实际判断人" /></label>
+        <button onClick={submit} disabled={!allDone || loading || submitted} className="rounded-xl bg-accent px-7 py-3 font-bold text-white disabled:opacity-40">{submitted ? "✓ 反馈已提交" : "统一提交全部反馈"}</button>
+      </div>
+      {!allDone && !submitted && <p className="mt-3 text-sm text-gray-600">还需完成 {Math.max(0, result.cases.length - completed)} 个判断，并填写审核人。</p>}
+    </div>}
+
+    {result && <details className="rounded-2xl border border-line bg-white p-5 text-sm text-gray-600"><summary className="cursor-pointer font-semibold text-gray-800">查看技术信息</summary><div className="mt-3 grid gap-2 sm:grid-cols-2"><p>运行ID：{result.search_run_id}</p><p>检索版本：{result.scoring_version}</p><p>使用场景：{result.usage_mode}</p><p>排版模式与外部参考：不参与日常结果</p></div></details>}
+  </div>;
 }
+
+function CaseRecommendation({ item, detail, value, disabled, onChange }: { item: LayoutSearchResult; detail?: CaseOut; value?: { relevance: Decision; notes: string }; disabled: boolean; onChange: (value: { relevance: Decision; notes: string }) => void }) {
+  return <article className="overflow-hidden rounded-3xl border border-line bg-white shadow-sm"><div className="grid gap-0 lg:grid-cols-[minmax(360px,48%)_1fr]">
+    <a href={detail?.image?.url} target="_blank" rel="noreferrer" className="grid min-h-[30rem] place-items-center bg-gray-100">{detail?.image ? <><span className="sr-only">点击图片放大</span>{/* eslint-disable-next-line @next/next/no-img-element */}<img src={detail.image.url} alt={detail.name || item.name} className="max-h-[38rem] w-full object-contain" /></> : "图片加载中…"}</a>
+    <div className="p-7"><p className="text-sm font-semibold text-accent">推荐案例 {item.rank}</p><h2 className="mt-1 text-2xl font-bold">{detail?.name || item.name}</h2><dl className="mt-4 grid gap-3 text-sm sm:grid-cols-2"><Info label="产品品类" value={detail?.product_category || "—"} /><Info label="内容用途" value={item.content_purpose || detail?.content_purpose || "—"} /><Info label="页面角色" value={item.page_role || detail?.page_role || "—"} /></dl>
+      <div className="mt-5 rounded-2xl bg-emerald-50 p-4"><b>推荐原因</b><p className="mt-2 text-sm leading-6">{(item.match_reasons || []).slice(0, 4).join("；") || "同品类、已确认公司案例"}</p></div>
+      <div className="mt-6 grid gap-3 sm:grid-cols-3">{(["relevant", "irrelevant", "partially_relevant"] as Decision[]).map((choice) => <button key={choice} disabled={disabled} onClick={() => onChange({ relevance: choice, notes: value?.notes || "" })} className={`rounded-xl border-2 px-4 py-3 font-semibold ${value?.relevance === choice ? "border-accent bg-accent text-white" : "border-line"}`}>{value?.relevance === choice ? "✓ " : ""}{labels[choice]}</button>)}</div>
+      {value && <input disabled={disabled} value={value.notes} onChange={(event) => onChange({ ...value, notes: event.target.value })} className="field mt-4" placeholder="补充说明（选填）" />}
+      <details className="mt-5 rounded-xl border border-line p-4 text-sm text-gray-600"><summary className="cursor-pointer font-semibold text-gray-800">查看技术信息</summary><div className="mt-2"><p>内部案例ID：{item.id}</p><p>算法分数：{item.total_score}</p><p>蓝图ID：{item.source_blueprint_ids.join("、")}</p></div></details>
+    </div>
+  </div></article>;
+}
+
+function Summary({ label, value }: { label: string; value: string }) { return <div className="rounded-2xl bg-canvas p-4"><div className="text-sm text-gray-500">{label}</div><div className="mt-1 font-bold">{value || "—"}</div></div>; }
+function Info({ label, value }: { label: string; value: string }) { return <div><dt className="text-gray-500">{label}</dt><dd className="mt-1 font-semibold">{value}</dd></div>; }

@@ -423,7 +423,7 @@ class RequirementReferenceAnalysis(Base):
 
 
 class LayoutSearchRun(Base):
-    """Immutable query/result snapshot used only for retrieval evaluation."""
+    """Immutable query/result snapshot for evaluation or daily use."""
 
     __tablename__ = "layout_search_runs"
 
@@ -437,6 +437,7 @@ class LayoutSearchRun(Base):
     query_snapshot_json = Column(Text, default="{}")
     result_snapshot_json = Column(Text, default="{}")
     scoring_version = Column(String, default="layout-search-rules-v1", index=True)
+    usage_mode = Column(String, default="legacy", nullable=False, index=True)
     reference_analysis_id = Column(
         Integer,
         ForeignKey("requirement_reference_analyses.id", ondelete="SET NULL"),

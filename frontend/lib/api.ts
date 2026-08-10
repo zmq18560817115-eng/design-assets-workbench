@@ -416,6 +416,8 @@ export interface LayoutSearchResult {
   company_score_eligible: boolean;
   acceptance_eligible: boolean;
   rank: number;
+  content_purpose?: string;
+  page_role?: string;
 }
 
 export interface LayoutSearchResponse {
@@ -441,6 +443,30 @@ export interface LayoutSearchResponse {
     } | null;
   };
   scoring_version: string;
+  usage_mode?: string;
+  feedback?: Array<{
+    result_type: "case";
+    result_id: number;
+    rank: number;
+    relevance: "relevant" | "partially_relevant" | "irrelevant";
+    reviewer: string;
+    notes: string;
+  }>;
+}
+
+export interface DailyWorkbench {
+  pending_requirements: number;
+  searchable_requirements: number;
+  pending_feedback: number;
+  continue_requirement_id: number | null;
+  recent_runs: Array<{
+    run_id: number;
+    requirement_id: number;
+    requirement_title: string;
+    case_count: number;
+    feedback_complete: boolean;
+    created_at: string;
+  }>;
 }
 
 export interface RealSearchAcceptanceResult extends LayoutSearchResult {
@@ -624,6 +650,8 @@ export const api = {
       j<CaseOut[]>(r)
     );
   },
+  companyCases: () =>
+    fetch("/api/company-cases", { cache: "no-store" }).then((r) => j<CaseOut[]>(r)),
   case: (id: number | string) =>
     fetch(`/api/cases/${id}`, { cache: "no-store" }).then((r) => j<CaseOut>(r)),
   updateCaseBusiness: (id: number | string, payload: CaseBusinessUpdate) =>
@@ -795,6 +823,7 @@ export const api = {
       case_limit: 20,
       include_unverified: false,
       reanalyze_reference: false,
+      scoring_version: "layout-search-ranking-v2",
     }
   ) =>
     fetch(`/api/business-requirements/${requirementId}/layout-search`, {
@@ -802,6 +831,34 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }).then((r) => j<LayoutSearchResponse>(r)),
+  dailySearch: (requirementId: number | string) =>
+    fetch(`/api/business-requirements/${requirementId}/daily-search`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ case_limit: 5 }),
+    }).then((r) => j<LayoutSearchResponse>(r)),
+  latestDailySearch: (requirementId: number | string) =>
+    fetch(`/api/business-requirements/${requirementId}/daily-search/latest`, {
+      cache: "no-store",
+    }).then((r) => j<LayoutSearchResponse>(r)),
+  submitDailySearchFeedback: (
+    runId: number,
+    payload: {
+      reviewer: string;
+      decisions: Array<{
+        result_id: number;
+        rank: number;
+        relevance: "relevant" | "partially_relevant" | "irrelevant";
+        notes?: string;
+      }>;
+    }
+  ) => fetch(`/api/layout-search-runs/${runId}/daily-feedback`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  }).then((r) => j<{ created: number; total: number; idempotent: boolean }>(r)),
+  dailyWorkbench: () =>
+    fetch("/api/daily-workbench", { cache: "no-store" }).then((r) => j<DailyWorkbench>(r)),
   latestRequirementLayoutSearch: (requirementId: number | string) =>
     fetch(`/api/business-requirements/${requirementId}/layout-search/latest`, {
       cache: "no-store",

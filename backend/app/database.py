@@ -398,3 +398,17 @@ def _auto_migrate():
                         f"ALTER TABLE layout_search_datasets ADD COLUMN {col} "
                         "TEXT DEFAULT 'layout-search-rules-v1'"
                     ))
+    if "layout_search_runs" in tables:
+        run_cols = {
+            c["name"] for c in inspector.get_columns("layout_search_runs")
+        }
+        if "usage_mode" not in run_cols:
+            with engine.begin() as conn:
+                conn.execute(text(
+                    "ALTER TABLE layout_search_runs ADD COLUMN usage_mode "
+                    "TEXT NOT NULL DEFAULT 'legacy'"
+                ))
+                conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_layout_search_runs_usage_mode "
+                    "ON layout_search_runs (usage_mode)"
+                ))

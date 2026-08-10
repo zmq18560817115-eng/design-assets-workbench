@@ -634,6 +634,9 @@ class LayoutSearchInput(BaseModel):
     case_limit: int = Field(default=20, ge=1, le=100)
     include_unverified: bool = False
     reanalyze_reference: bool = False
+    scoring_version: Literal[
+        "layout-search-rules-v1", "layout-search-ranking-v2"
+    ] = "layout-search-rules-v1"
 
 
 class LayoutSearchFeedbackCreate(BaseModel):
@@ -643,6 +646,22 @@ class LayoutSearchFeedbackCreate(BaseModel):
     relevance: Literal["relevant", "partially_relevant", "irrelevant"]
     reviewer: str = Field(min_length=1, max_length=120)
     notes: str = ""
+
+
+class DailyLayoutSearchInput(BaseModel):
+    case_limit: int = Field(default=5, ge=1, le=5)
+
+
+class DailyLayoutSearchDecision(BaseModel):
+    result_id: int = Field(ge=1)
+    rank: int = Field(ge=1, le=5)
+    relevance: Literal["relevant", "partially_relevant", "irrelevant"]
+    notes: str = ""
+
+
+class DailyLayoutSearchFeedbackSubmit(BaseModel):
+    reviewer: str = Field(min_length=1, max_length=120)
+    decisions: list[DailyLayoutSearchDecision] = Field(min_length=1, max_length=5)
 
 
 class RealSearchAcceptanceFeedbackCreate(BaseModel):

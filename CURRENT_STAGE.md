@@ -1,60 +1,52 @@
-# 当前阶段：P3.2-F 公司案例检索主线验收通过
+# 当前阶段：日常公司案例检索
 
-公司案例检索主线已经完成真实Brief、Calibration人工判断和一次性Holdout盲测闭环。当前正式检索版本为 `layout-search-ranking-v2`，可用于“真实业务需求 → 推荐公司案例”。
+本文件是项目当前阶段的唯一依据。
 
 ## 当前主线
 
 ```text
-素材进入 → 结构拆解 → 排版模式证据 → 真实Brief
-         → 公司案例检索 → 人工反馈 → Calibration冻结
-         → Holdout一次性盲测 → 案例检索稳定使用
+真实Brief录入
+→ 人工确认BusinessRequirement
+→ layout-search-ranking-v2检索
+→ 最多5个合格公司案例
+→ 设计师选择参考案例
+→ 统一保存人工反馈
 ```
 
-当前主线状态：**公司案例检索已通过真实业务验收**。
+日常设计师只需要使用：
 
-## F7 Holdout验收结论
+- 工作台 `/`
+- 业务需求 `/requirements`
+- 公司案例 `/company-cases`
 
-- 数据集：`real-search-acceptance-v1`；
-- 检索版本：`layout-search-ranking-v2`；
-- Holdout需求：ID 2、7、8，均只运行一次；
-- 人工判断：21条，审核人均为“张茗淇”；
-- 案例Top 5准确率：90%（9/10）；
-- 有结果需求ID 2、8的首个合适案例均位于第1名；
-- 无结果需求ID 7正确返回空结果；
-- 跨品类推荐：0；
-- 禁止项违规：0；
-- SQLite完整性：`ok`。
+## 正式检索边界
 
-阶段完成标志：`case_search_holdout_passed`。
+- 新的日常检索固定使用 `layout-search-ranking-v2`。
+- 快照标记 `usage_mode=daily_use`，创建后不覆盖。
+- 候选只允许 `company_published + verified LayoutBlueprint + verified CaseBusinessContext`。
+- 产品品类不一致或触犯禁止项直接排除。
+- 只返回Top 5公司案例；没有结果时允许明确为空。
+- 排版模式和外部参考不进入日常检索结果。
+- ranking-v2日常运行不读取Calibration、Holdout或Ground Truth答案。
 
-## 冻结边界
+## 历史数据保护
 
-- 不重新运行或读取本次Holdout用于调参；
-- 不修改已冻结Calibration答案或已提交Holdout人工答案；
-- 不覆盖 `layout-search-ranking-v2` 的历史运行快照；
-- 后续规则变化必须使用新版本和新的验收数据集；
-- 不调用视觉模型，不执行图片Calibration或模型微调。
+- 既有Image、Case、LayoutBlueprint、CaseBusinessContext、BusinessRequirement、LayoutSearchRun与Feedback继续复用。
+- 已确认的50条案例业务上下文、真实需求和历史反馈保留。
+- Calibration、一次性Holdout及Ground Truth保持冻结，不重跑、不覆盖。
+- `layout-search-rules-v1`和既有v2验收运行仅作为历史快照保留。
+- 历史阶段文档、验收页面和管理员接口保留，但不属于设计师日常导航。
 
-## 正式可用范围
+## 管理员保留功能
 
-- 已确认真实Brief可以检索合格公司案例；
-- 产品品类不一致和禁止项违规继续作为硬排除条件；
-- 没有合格公司证据时允许明确返回空结果；
-- 当前结论只覆盖公司案例检索，不覆盖排版模式推荐。
+标注审核、排版模式、AI拆解校准、模型服务诊断、数据集管理、Prompt版本与运行历史移入管理员区域。路由和数据均不删除。
 
-人工验收记录入口：`http://127.0.0.1:3100/layout-search/holdout/real-search-acceptance-v1`。
+## 暂停事项
 
-## 独立暂停项
+- 排版模式推荐。
+- 视觉模型批量分析和图片Calibration。
+- Holdout重新执行或用于继续调参。
+- 图片生成、模型微调和设计审核智能体。
+- 奶瓶、异常素材及其他非主线功能。
 
-排版模式推荐继续作为独立知识缺口暂停，原因：现有公司素材尚不能形成满足0.72结构相似度门槛的部分多品测评模式。不得通过降低门槛、跨结构合并或隐藏所有模式来宣称通过。
-
-同时继续暂停：
-
-- 视觉模型批量分析；
-- 奶瓶和异常素材处理；
-- 模型微调；
-- 候选设计审核智能体；
-- 图片生成；
-- 非主线页面优化。
-
-暂停任务不删除现有代码、证据或历史数据。羊脂膏与恒温杯的多品测评模式缺口应在独立人工审核流程中补证，不影响已通过的公司案例检索主线。
+历史验收结论保存在原阶段文档和冻结数据库记录中，仅作为历史资料，不作为当前页面操作说明。

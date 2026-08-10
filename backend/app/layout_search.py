@@ -261,6 +261,8 @@ def _latest_case_blueprints(
     *,
     evidence_scope: str = "company",
     allowed_case_ids: set[int] | None = None,
+    exact_company_published_only: bool = False,
+    verified_context_only: bool = False,
 ) -> list[tuple[models.Case, models.LayoutBlueprint, bool]]:
     rows = (
         db.query(models.LayoutBlueprint)
@@ -278,6 +280,12 @@ def _latest_case_blueprints(
     for row in rows:
         case = row.case
         if not case or not case.image:
+            continue
+        if (
+            evidence_scope == "company"
+            and exact_company_published_only
+            and case.image.source_type != "company_published"
+        ):
             continue
         allowed = (
             is_company_evidence(
@@ -297,6 +305,14 @@ def _latest_case_blueprints(
     for case_id, latest in latest_any.items():
         if allowed_case_ids is not None and case_id not in allowed_case_ids:
             continue
+        if verified_context_only:
+            context = (
+                db.query(models.CaseBusinessContext)
+                .filter_by(case_id=case_id, confirmation_status="verified")
+                .first()
+            )
+            if not context:
+                continue
         selected = latest_verified.get(case_id)
         if selected:
             result.append((selected.case, selected, True))
@@ -584,11 +600,19 @@ def run_search(
     reanalyze_reference: bool = False,
     allowed_case_ids: set[int] | None = None,
     strict_product_category: bool = False,
+    exact_company_published_only: bool = False,
+    verified_context_only: bool = False,
+    include_patterns: bool = True,
+    include_external_references: bool = True,
+    analyze_reference_image: bool = True,
+    persist_run: bool = True,
+    usage_mode: str = "legacy",
     commit: bool = True,
 ) -> dict[str, Any]:
     started = time.perf_counter()
-    reference_row = analyze_reference(
-        db, requirement, reanalyze=reanalyze_reference
+    reference_row = (
+        analyze_reference(db, requirement, reanalyze=reanalyze_reference)
+        if analyze_reference_image else None
     )
     reference_blueprint = (
         _loads(reference_row.blueprint_json, {})
@@ -596,7 +620,7 @@ def run_search(
         else None
     )
 
-    verified_patterns = _formal_verified_patterns(db)
+    verified_patterns = _formal_verified_patterns(db) if include_patterns else []
     pattern_results, excluded = [], []
     for pattern in verified_patterns:
         pattern_categories = set(_list(pattern.product_category_tags_json))
@@ -612,7 +636,11 @@ def run_search(
 
     case_results = []
     for case, blueprint, verified in _latest_case_blueprints(
-        db, include_unverified, allowed_case_ids=allowed_case_ids
+        db,
+        include_unverified,
+        allowed_case_ids=allowed_case_ids,
+        exact_company_published_only=exact_company_published_only,
+        verified_context_only=verified_context_only,
     ):
         if strict_product_category and case.product_category != requirement.product_category:
             continue
@@ -631,20 +659,21 @@ def run_search(
         (excluded if forbidden else case_results).append(item)
 
     external_results = []
-    for case, blueprint, verified in _latest_case_blueprints(
-        db, include_unverified, evidence_scope="external"
-    ):
-        item, forbidden = _score_candidate(
-            requirement,
-            result_type="external_reference",
-            source=case,
-            blueprint=blueprint,
-            verified=verified,
-            reference_blueprint=reference_blueprint,
-            related_pattern_ids=[],
-        )
-        if not forbidden:
-            external_results.append(item)
+    if include_external_references:
+        for case, blueprint, verified in _latest_case_blueprints(
+            db, include_unverified, evidence_scope="external"
+        ):
+            item, forbidden = _score_candidate(
+                requirement,
+                result_type="external_reference",
+                source=case,
+                blueprint=blueprint,
+                verified=verified,
+                reference_blueprint=reference_blueprint,
+                related_pattern_ids=[],
+            )
+            if not forbidden:
+                external_results.append(item)
 
     def ranked(items: list[dict], limit: int) -> list[dict]:
         items.sort(key=lambda value: (-value["total_score"], value["id"]))
@@ -696,7 +725,14 @@ def run_search(
             ),
         },
         "scoring_version": SCORING_VERSION,
+        "usage_mode": usage_mode,
     }
+    if not persist_run:
+        return {
+            "requirement": crud.serialize_business_requirement(requirement),
+            "search_run_id": 0,
+            **result_snapshot,
+        }
     run = models.LayoutSearchRun(
         requirement_id=requirement.id,
         query_snapshot_json=json.dumps(
@@ -708,6 +744,7 @@ def run_search(
             result_snapshot, ensure_ascii=False, default=str
         ),
         scoring_version=SCORING_VERSION,
+        usage_mode=usage_mode,
         reference_analysis_id=reference_row.id if reference_row else None,
         elapsed_ms=elapsed_ms,
     )
@@ -752,6 +789,7 @@ def add_feedback(
     relevance: str,
     reviewer: str,
     notes: str = "",
+    commit: bool = True,
 ) -> models.LayoutSearchFeedback:
     snapshot = _loads(run.result_snapshot_json, {})
     rows = snapshot.get("patterns" if result_type == "pattern" else "cases", [])
@@ -760,6 +798,25 @@ def add_feedback(
     )
     if not expected or expected.get("rank") != rank:
         raise ValueError("反馈结果或排名不属于该检索运行")
+    normalized_reviewer = reviewer.strip()
+    latest = (
+        db.query(models.LayoutSearchFeedback)
+        .filter(
+            models.LayoutSearchFeedback.search_run_id == run.id,
+            models.LayoutSearchFeedback.result_type == result_type,
+            models.LayoutSearchFeedback.result_id == result_id,
+            models.LayoutSearchFeedback.reviewer == normalized_reviewer,
+        )
+        .order_by(models.LayoutSearchFeedback.id.desc())
+        .first()
+    )
+    if (
+        latest
+        and latest.rank == rank
+        and latest.relevance == relevance
+        and (latest.notes or "") == notes
+    ):
+        return latest
     row = models.LayoutSearchFeedback(
         search_run_id=run.id,
         requirement_id=run.requirement_id,
@@ -767,13 +824,59 @@ def add_feedback(
         result_id=result_id,
         rank=rank,
         relevance=relevance,
-        reviewer=reviewer.strip(),
+        reviewer=normalized_reviewer,
         notes=notes,
     )
     db.add(row)
-    db.commit()
-    db.refresh(row)
+    if commit:
+        db.commit()
+        db.refresh(row)
+    else:
+        db.flush()
     return row
+
+
+def submit_daily_feedback(
+    db: Session,
+    run: models.LayoutSearchRun,
+    *,
+    reviewer: str,
+    decisions: list[dict[str, Any]],
+) -> dict[str, Any]:
+    if run.usage_mode != "daily_use" or run.scoring_version != "layout-search-ranking-v2":
+        raise ValueError("只能提交日常 ranking-v2 检索反馈")
+    snapshot = _loads(run.result_snapshot_json, {})
+    cases = snapshot.get("cases") or []
+    expected = {(int(row["id"]), int(row["rank"])) for row in cases}
+    received = {(int(row["result_id"]), int(row["rank"])) for row in decisions}
+    if len(received) != len(decisions) or received != expected:
+        raise ValueError("必须完成本次全部公司案例判断后统一提交")
+    before = db.query(models.LayoutSearchFeedback).filter_by(
+        search_run_id=run.id, reviewer=reviewer.strip()
+    ).count()
+    try:
+        rows = [
+            add_feedback(
+                db,
+                run,
+                result_type="case",
+                result_id=int(item["result_id"]),
+                rank=int(item["rank"]),
+                relevance=str(item["relevance"]),
+                reviewer=reviewer,
+                notes=str(item.get("notes") or ""),
+                commit=False,
+            )
+            for item in decisions
+        ]
+        db.commit()
+        after = db.query(models.LayoutSearchFeedback).filter_by(
+            search_run_id=run.id, reviewer=reviewer.strip()
+        ).count()
+        return {"created": after - before, "total": len(rows), "idempotent": after == before}
+    except Exception:
+        db.rollback()
+        raise
 
 
 def legacy_feedback_evaluation(db: Session) -> dict[str, Any]:

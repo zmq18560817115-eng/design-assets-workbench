@@ -32,7 +32,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy import func
 
 from . import (
-    acceptance_pack, analysis_evaluation, batch, business_requirement_review, candidate_patterns, concept, config, crud, imagehash, layout_patterns, layout_search,
+    acceptance_pack, analysis_evaluation, batch, business_requirement_review, calibration_ranking_v2, candidate_patterns, concept, config, crud, imagehash, layout_patterns, layout_search,
     llm, models, overlay, vlm,
     acceptance_pack, batch, concept, config, crud, imagehash, layout_blueprint, layout_patterns, layout_search,
     disinfection_annotations, llm, models, overlay, provider_workflow, vlm,
@@ -72,6 +72,8 @@ from .schemas import (
     LayoutPatternCandidateAction,
     LayoutSearchInput,
     LayoutSearchFeedbackCreate,
+    DailyLayoutSearchInput,
+    DailyLayoutSearchFeedbackSubmit,
     LayoutSearchGroundTruthCreate,
     LayoutSearchGroundTruthFreeze,
     LayoutSearchGroundTruthUpdate,
@@ -1322,6 +1324,37 @@ def list_cases(
     return [crud.serialize_case(c) for c in cases]
 
 
+@app.get("/api/company-cases", response_model=list[CaseOut])
+def list_searchable_company_cases(db: Session = Depends(get_db)):
+    """Designer-facing library: only cases eligible for daily retrieval."""
+    rows = (
+        db.query(models.Case)
+        .join(models.Image, models.Image.id == models.Case.image_id)
+        .join(models.CaseBusinessContext, models.CaseBusinessContext.case_id == models.Case.id)
+        .filter(
+            models.Image.source_type == "company_published",
+            models.CaseBusinessContext.confirmation_status == "verified",
+        )
+        .order_by(models.Case.id.desc())
+        .all()
+    )
+    result = []
+    for case in rows:
+        verified = (
+            db.query(models.LayoutBlueprint.id)
+            .filter_by(case_id=case.id, review_status="verified")
+            .first()
+        )
+        if verified:
+            item = crud.serialize_case(case)
+            try:
+                item["page_role"] = normalize_page_role(item.get("page_role"))
+            except ValueError:
+                item["page_role"] = "other"
+            result.append(item)
+    return result
+
+
 @app.get("/api/cases/{case_id}", response_model=CaseOut)
 def get_case(case_id: int, db: Session = Depends(get_db)):
     case = db.query(models.Case).filter(models.Case.id == case_id).first()
@@ -1965,14 +1998,79 @@ def search_requirement_layouts(
     requirement = db.get(models.BusinessRequirement, requirement_id)
     if not requirement:
         raise HTTPException(status_code=404, detail="业务需求不存在")
-    return layout_search.run_search(
-        db,
-        requirement,
-        pattern_limit=payload.pattern_limit,
-        case_limit=payload.case_limit,
-        include_unverified=payload.include_unverified,
-        reanalyze_reference=payload.reanalyze_reference,
-    )
+    try:
+        if payload.scoring_version == calibration_ranking_v2.SCORING_VERSION:
+            return calibration_ranking_v2.run_production_search(
+                db,
+                requirement,
+                case_limit=min(payload.case_limit, 5),
+            )
+        return layout_search.run_search(
+            db,
+            requirement,
+            pattern_limit=payload.pattern_limit,
+            case_limit=payload.case_limit,
+            include_unverified=payload.include_unverified,
+            reanalyze_reference=payload.reanalyze_reference,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/business-requirements/{requirement_id}/daily-search")
+def daily_search_requirement_cases(
+    requirement_id: int,
+    payload: DailyLayoutSearchInput,
+    db: Session = Depends(get_db),
+):
+    requirement = db.get(models.BusinessRequirement, requirement_id)
+    if not requirement:
+        raise HTTPException(status_code=404, detail="业务需求不存在")
+    try:
+        return calibration_ranking_v2.run_production_search(
+            db, requirement, case_limit=payload.case_limit
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get("/api/business-requirements/{requirement_id}/daily-search/latest")
+def latest_daily_requirement_search(
+    requirement_id: int,
+    db: Session = Depends(get_db),
+):
+    requirement = db.get(models.BusinessRequirement, requirement_id)
+    if not requirement:
+        raise HTTPException(status_code=404, detail="业务需求不存在")
+    result = calibration_ranking_v2.latest_daily_search(db, requirement)
+    if not result:
+        raise HTTPException(status_code=404, detail="该需求尚无日常检索记录")
+    return result
+
+
+@app.post("/api/layout-search-runs/{run_id}/daily-feedback")
+def submit_daily_search_feedback(
+    run_id: int,
+    payload: DailyLayoutSearchFeedbackSubmit,
+    db: Session = Depends(get_db),
+):
+    run = db.get(models.LayoutSearchRun, run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="检索运行不存在")
+    try:
+        return layout_search.submit_daily_feedback(
+            db,
+            run,
+            reviewer=payload.reviewer,
+            decisions=[item.model_dump() for item in payload.decisions],
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get("/api/daily-workbench")
+def get_daily_workbench(db: Session = Depends(get_db)):
+    return calibration_ranking_v2.daily_workbench(db)
 
 
 @app.get("/api/business-requirements/{requirement_id}/layout-search/latest")

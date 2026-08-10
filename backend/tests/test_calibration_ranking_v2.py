@@ -26,3 +26,23 @@ class CalibrationRankingV2Tests(unittest.TestCase):
 
     def test_version_is_immutable_name(self):
         self.assertEqual(ranking.SCORING_VERSION, "layout-search-ranking-v2")
+
+    def test_production_search_rejects_fixture_and_legacy_company_alias(self):
+        fixture = SimpleNamespace(
+            name="P3-education-0",
+            image=SimpleNamespace(
+                source_type="company_finished_asset",
+                url="/uploads/fixture-0.png",
+                filename="fixture.png",
+            ),
+        )
+        real = SimpleNamespace(
+            name="公司成品案例",
+            image=SimpleNamespace(
+                source_type="company_published",
+                url="/uploads/real.png",
+                filename="real.png",
+            ),
+        )
+        self.assertFalse(ranking._is_production_company_case(fixture))
+        self.assertTrue(ranking._is_production_company_case(real))

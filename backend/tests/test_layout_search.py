@@ -954,3 +954,191 @@ class LayoutSearchTest(unittest.TestCase):
             case.content_type = original_content_type
             case.content_purpose = original_content_purpose
             self.db.commit()
+
+    def test_62_explicit_v2_search_is_immutable_and_idempotent(self):
+        requirement_id = self.requirement_ids[0]
+        payload = {
+            "pattern_limit": 10,
+            "case_limit": 20,
+            "include_unverified": False,
+            "reanalyze_reference": False,
+            "scoring_version": "layout-search-ranking-v2",
+        }
+        first = self.client.post(
+            f"/api/business-requirements/{requirement_id}/layout-search",
+            json=payload,
+        )
+        second = self.client.post(
+            f"/api/business-requirements/{requirement_id}/layout-search",
+            json=payload,
+        )
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertEqual(first.json()["scoring_version"], "layout-search-ranking-v2")
+        self.assertEqual(first.json()["search_run_id"], second.json()["search_run_id"])
+        count = self.db.query(models.LayoutSearchRun).filter_by(
+            requirement_id=requirement_id,
+            scoring_version="layout-search-ranking-v2",
+        ).count()
+        self.assertEqual(count, 1)
+
+    def test_63_identical_feedback_is_idempotent_but_changes_append(self):
+        result = self.search()
+        row = result["patterns"][0]
+        url = f"/api/layout-search-runs/{result['search_run_id']}/feedback"
+        payload = {
+            "result_type": "pattern",
+            "result_id": row["id"],
+            "rank": row["rank"],
+            "relevance": "relevant",
+            "reviewer": "feedback-idempotency-reviewer",
+            "notes": "same decision",
+        }
+        first = self.client.post(url, json=payload)
+        second = self.client.post(url, json=payload)
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertEqual(first.json()["id"], second.json()["id"])
+        self.assertEqual(
+            self.db.query(models.LayoutSearchFeedback).filter_by(
+                search_run_id=result["search_run_id"],
+                result_type="pattern",
+                result_id=row["id"],
+                reviewer="feedback-idempotency-reviewer",
+            ).count(),
+            1,
+        )
+
+        changed = self.client.post(
+            url,
+            json={**payload, "relevance": "irrelevant", "notes": "changed"},
+        )
+        self.assertEqual(changed.status_code, 200, changed.text)
+        self.assertNotEqual(first.json()["id"], changed.json()["id"])
+        self.assertEqual(
+            self.db.query(models.LayoutSearchFeedback).filter_by(
+                search_run_id=result["search_run_id"],
+                result_type="pattern",
+                result_id=row["id"],
+                reviewer="feedback-idempotency-reviewer",
+            ).count(),
+            2,
+        )
+
+    def test_64_daily_v2_uses_only_eligible_company_cases_and_batches_feedback(self):
+        image = models.Image(
+            url="/uploads/daily-company.png",
+            filename="daily-company.png",
+            source_type="company_published",
+        )
+        self.db.add(image)
+        self.db.flush()
+        case = models.Case(
+            image_id=image.id,
+            name="daily-company-case",
+            product_category="日常检索测试品类",
+            content_purpose="产品说明",
+            page_role="function_explanation",
+            status="public",
+        )
+        self.db.add(case)
+        self.db.flush()
+        modules = self.make_modules(["main_title", "product_image", "selling_point"])
+        self.db.add(models.LayoutBlueprint(
+            case_id=case.id,
+            canvas_ratio="3:4",
+            orientation="portrait",
+            grid_columns=6,
+            grid_rows=12,
+            reading_flow="top-to-bottom",
+            information_density="medium",
+            text_image_ratio=.5,
+            module_count=len(modules),
+            modules_json=json.dumps(modules),
+            version=1,
+            review_status="verified",
+        ))
+        self.db.add(models.CaseBusinessContext(
+            case_id=case.id,
+            content_purpose="产品说明",
+            channel="小红书",
+            page_role="function_explanation",
+            source_fingerprint="daily-company-case",
+            confirmation_status="verified",
+            reviewer="daily-reviewer",
+        ))
+        requirement = models.BusinessRequirement(
+            title="日常检索真实需求",
+            product_category="日常检索测试品类",
+            channel="小红书",
+            content_purpose="产品说明",
+            page_role="function_explanation",
+            canvas_ratio="3:4",
+            required_modules_json=json.dumps(["main_title", "product_image"]),
+            optional_modules_json="[]",
+            forbidden_modules_json="[]",
+            status="confirmed",
+        )
+        self.db.add(requirement)
+        self.db.commit()
+
+        legacy_before = self.db.query(models.LayoutSearchRun).filter_by(
+            scoring_version="layout-search-rules-v1"
+        ).count()
+        ground_truth_before = self.db.query(models.LayoutSearchGroundTruth).count()
+        response = self.client.post(
+            f"/api/business-requirements/{requirement.id}/daily-search",
+            json={"case_limit": 5},
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = response.json()
+        self.assertEqual(payload["scoring_version"], "layout-search-ranking-v2")
+        self.assertEqual(payload["usage_mode"], "daily_use")
+        self.assertEqual([row["id"] for row in payload["cases"]], [case.id])
+        self.assertLessEqual(len(payload["cases"]), 5)
+        self.assertEqual(payload["patterns"], [])
+        self.assertEqual(payload["external_references"], [])
+        self.assertEqual(
+            self.db.query(models.LayoutSearchRun).filter_by(
+                scoring_version="layout-search-rules-v1"
+            ).count(),
+            legacy_before,
+        )
+        self.assertEqual(self.db.query(models.LayoutSearchGroundTruth).count(), ground_truth_before)
+        run = self.db.get(models.LayoutSearchRun, payload["search_run_id"])
+        query = json.loads(run.query_snapshot_json)
+        self.assertEqual(run.usage_mode, "daily_use")
+        self.assertFalse(query["calibration_labels_read"])
+        self.assertFalse(query["holdout_labels_read"])
+        self.assertFalse(query["ground_truth_read"])
+
+        decision = {
+            "result_id": case.id,
+            "rank": 1,
+            "relevance": "relevant",
+            "notes": "可采用",
+        }
+        first = self.client.post(
+            f"/api/layout-search-runs/{run.id}/daily-feedback",
+            json={"reviewer": "张茗淇", "decisions": [decision]},
+        )
+        second = self.client.post(
+            f"/api/layout-search-runs/{run.id}/daily-feedback",
+            json={"reviewer": "张茗淇", "decisions": [decision]},
+        )
+        self.assertEqual(first.status_code, 200, first.text)
+        self.assertEqual(first.json()["created"], 1)
+        self.assertEqual(second.status_code, 200, second.text)
+        self.assertTrue(second.json()["idempotent"])
+        self.assertEqual(
+            self.db.query(models.LayoutSearchFeedback).filter_by(search_run_id=run.id).count(),
+            1,
+        )
+        self.db.query(models.LayoutSearchFeedback).filter_by(search_run_id=run.id).delete()
+        self.db.query(models.LayoutSearchRun).filter_by(requirement_id=requirement.id).delete()
+        self.db.query(models.CaseBusinessContext).filter_by(case_id=case.id).delete()
+        self.db.query(models.LayoutBlueprint).filter_by(case_id=case.id).delete()
+        self.db.delete(requirement)
+        self.db.delete(case)
+        self.db.delete(image)
+        self.db.commit()

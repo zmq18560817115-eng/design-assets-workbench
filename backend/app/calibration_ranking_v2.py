@@ -90,6 +90,38 @@ def _same_category(requirement: models.BusinessRequirement, candidate: models.Ca
     return bool(actual and requirement.product_category and values_match("product_category", actual, requirement.product_category))
 
 
+def _is_production_company_case(case: models.Case | None) -> bool:
+    if not case or not case.image:
+        return False
+    if case.image.source_type != "company_published":
+        return False
+    marker = " ".join((case.name or "", case.image.url or "", case.image.filename or "")).lower()
+    return "fixture" not in marker and not (case.name or "").startswith("P3-")
+
+
+def _snapshot_is_production_eligible(db: Session, snapshot: dict[str, Any]) -> bool:
+    if snapshot.get("patterns") or snapshot.get("external_references"):
+        return False
+    for item in snapshot.get("cases") or []:
+        case = db.get(models.Case, int(item["id"]))
+        if not _is_production_company_case(case):
+            return False
+        blueprint = (
+            db.query(models.LayoutBlueprint)
+            .filter_by(case_id=case.id, review_status="verified")
+            .order_by(models.LayoutBlueprint.version.desc(), models.LayoutBlueprint.id.desc())
+            .first()
+        )
+        context = (
+            db.query(models.CaseBusinessContext)
+            .filter_by(case_id=case.id, confirmation_status="verified")
+            .first()
+        )
+        if not blueprint or not context:
+            return False
+    return True
+
+
 def rerank_snapshot(
     db: Session,
     requirement: models.BusinessRequirement,
@@ -114,8 +146,19 @@ def rerank_snapshot(
         if not case or not blueprint:
             excluded.append({"result_type": "case", "id": item.get("id"), "reason": "案例或verified蓝图不可追溯"})
             continue
+        if not _is_production_company_case(case):
+            excluded.append({"result_type": "case", "id": case.id, "reason": "非正式company_published公司案例"})
+            continue
         if not _same_category(requirement, case):
             excluded.append({"result_type": "case", "id": case.id, "reason": "产品品类不一致"})
+            continue
+        context = (
+            db.query(models.CaseBusinessContext)
+            .filter_by(case_id=case.id, confirmation_status="verified")
+            .first()
+        )
+        if not context:
+            excluded.append({"result_type": "case", "id": case.id, "reason": "案例业务上下文未确认"})
             continue
         capacity, capacity_reasons = _case_capacity(case, blueprint)
         adjusted = float(item.get("total_score") or 0)
@@ -126,8 +169,11 @@ def rerank_snapshot(
                 adjusted -= 45
                 deductions.append("多品需求，但现有结构缺少可信的对比或信息容量信号")
         item["v2_score"] = round(adjusted, 2)
+        item["total_score"] = item["v2_score"]
         item["match_reasons"] = list(item.get("match_reasons") or []) + capacity_reasons
         item["deduction_reasons"] = deductions
+        item["content_purpose"] = context.content_purpose or ""
+        item["page_role"] = context.page_role or ""
         item["label_status"] = "frozen" if ("case", case.id) in known_labels else "pending_calibration_label"
         ranked_cases.append(item)
     ranked_cases.sort(key=lambda value: (-float(value["v2_score"]), int(value["id"])))
@@ -209,6 +255,182 @@ def create_v2_runs(db: Session, *, dataset_version: str = DATASET_VERSION) -> di
         runs.append(row)
         created += 1
     return {"created": created, "runs": runs, "label_count": len(labels)}
+
+
+def run_production_search(
+    db: Session,
+    requirement: models.BusinessRequirement,
+    *,
+    case_limit: int = 5,
+) -> dict[str, Any]:
+    """Create or return an immutable daily-use v2 run for a confirmed brief."""
+    from . import crud, layout_search
+
+    if requirement.status != "confirmed":
+        raise ValueError("业务需求必须先完成人工确认")
+
+    existing = (
+        db.query(models.LayoutSearchRun)
+        .filter_by(
+            requirement_id=requirement.id,
+            scoring_version=SCORING_VERSION,
+            usage_mode="daily_use",
+        )
+        .order_by(models.LayoutSearchRun.id.desc())
+        .first()
+    )
+    if existing and _snapshot_is_production_eligible(
+        db, _loads(existing.result_snapshot_json, {})
+    ):
+        return {
+            "requirement": crud.serialize_business_requirement(requirement),
+            "search_run_id": existing.id,
+            **_loads(existing.result_snapshot_json, {}),
+        }
+
+    source = layout_search.run_search(
+        db,
+        requirement,
+        pattern_limit=1,
+        case_limit=100,
+        include_unverified=False,
+        reanalyze_reference=False,
+        strict_product_category=True,
+        exact_company_published_only=True,
+        verified_context_only=True,
+        include_patterns=False,
+        include_external_references=False,
+        analyze_reference_image=False,
+        persist_run=False,
+        usage_mode="daily_use",
+    )
+    snapshot = rerank_snapshot(
+        db,
+        requirement,
+        source,
+        known_labels=set(),
+    )
+    snapshot.pop("requirement", None)
+    snapshot.pop("search_run_id", None)
+    snapshot["cases"] = (snapshot.get("cases") or [])[: min(case_limit, 5)]
+    snapshot["patterns"] = []
+    snapshot["external_references"] = []
+    snapshot["usage_mode"] = "daily_use"
+    snapshot["pattern_empty_state"] = "排版模式推荐当前暂停"
+    snapshot["search_summary"].update({
+        "case_count": len(snapshot["cases"]),
+        "pattern_count": 0,
+        "external_reference_count": 0,
+    })
+    query = crud.serialize_business_requirement(requirement)
+    query.update({
+        "scoring_version": SCORING_VERSION,
+        "usage_mode": "daily_use",
+        "candidate_pool": "verified_company_cases",
+        "case_limit": min(case_limit, 5),
+        "calibration_labels_read": False,
+        "holdout_labels_read": False,
+        "ground_truth_read": False,
+    })
+    row = models.LayoutSearchRun(
+        requirement_id=requirement.id,
+        query_snapshot_json=json.dumps(query, ensure_ascii=False, default=str),
+        result_snapshot_json=json.dumps(snapshot, ensure_ascii=False, default=str),
+        scoring_version=SCORING_VERSION,
+        usage_mode="daily_use",
+        reference_analysis_id=None,
+        elapsed_ms=int(snapshot.get("search_summary", {}).get("elapsed_ms") or 0),
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {
+        "requirement": crud.serialize_business_requirement(requirement),
+        "search_run_id": row.id,
+        **snapshot,
+    }
+
+
+def latest_daily_search(
+    db: Session, requirement: models.BusinessRequirement,
+) -> dict[str, Any] | None:
+    from . import crud
+
+    run = (
+        db.query(models.LayoutSearchRun)
+        .filter_by(requirement_id=requirement.id, usage_mode="daily_use")
+        .order_by(models.LayoutSearchRun.id.desc())
+        .first()
+    )
+    if not run:
+        return None
+    latest: dict[tuple[str, int], models.LayoutSearchFeedback] = {}
+    for row in (
+        db.query(models.LayoutSearchFeedback)
+        .filter_by(search_run_id=run.id)
+        .order_by(models.LayoutSearchFeedback.id)
+        .all()
+    ):
+        latest[(row.result_type, row.result_id)] = row
+    return {
+        "requirement": crud.serialize_business_requirement(requirement),
+        "search_run_id": run.id,
+        **_loads(run.result_snapshot_json, {}),
+        "feedback": [
+            {
+                "result_type": row.result_type,
+                "result_id": row.result_id,
+                "rank": row.rank,
+                "relevance": row.relevance,
+                "reviewer": row.reviewer,
+                "notes": row.notes or "",
+            }
+            for row in latest.values()
+        ],
+    }
+
+
+def daily_workbench(db: Session) -> dict[str, Any]:
+    requirements = db.query(models.BusinessRequirement).order_by(
+        models.BusinessRequirement.updated_at.desc(), models.BusinessRequirement.id.desc()
+    ).all()
+    runs = (
+        db.query(models.LayoutSearchRun)
+        .filter_by(usage_mode="daily_use")
+        .order_by(models.LayoutSearchRun.id.desc())
+        .limit(10)
+        .all()
+    )
+    recent = []
+    pending_feedback = 0
+    for run in runs:
+        snapshot = _loads(run.result_snapshot_json, {})
+        cases = snapshot.get("cases") or []
+        judged = {
+            row.result_id
+            for row in db.query(models.LayoutSearchFeedback).filter_by(
+                search_run_id=run.id, result_type="case"
+            ).all()
+        }
+        complete = len(judged) == len(cases) and bool(cases)
+        if cases and not complete:
+            pending_feedback += 1
+        requirement = db.get(models.BusinessRequirement, run.requirement_id)
+        recent.append({
+            "run_id": run.id,
+            "requirement_id": run.requirement_id,
+            "requirement_title": requirement.title if requirement else "已删除需求",
+            "case_count": len(cases),
+            "feedback_complete": complete,
+            "created_at": run.created_at,
+        })
+    return {
+        "pending_requirements": sum(row.status != "confirmed" for row in requirements),
+        "searchable_requirements": sum(row.status == "confirmed" for row in requirements),
+        "pending_feedback": pending_feedback,
+        "recent_runs": recent,
+        "continue_requirement_id": recent[0]["requirement_id"] if recent else None,
+    }
 
 
 def metrics(db: Session, runs: list[models.LayoutSearchRun], *, dataset_version: str = DATASET_VERSION) -> dict[str, Any]:
