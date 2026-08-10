@@ -113,5 +113,93 @@ class BriefAssetKnowledgeTest(unittest.TestCase):
         self.assertEqual(rows[0]["requirement_key"], "需求唯一编号")
 
 
+    def test_historical_candidates_group_exact_sha_and_choose_canonical(self):
+        self.requirement.status = "confirmed"
+        self.requirement.product_category = "lanolin"
+        self.company_case.product_category = "lanolin"
+        duplicate_image = models.Image(
+            url="/uploads/final-copy.png", filename="final-copy.png",
+            source_type="company_published", original_sha256="a" * 64,
+        )
+        self.db.add(duplicate_image)
+        self.db.flush()
+        duplicate_case = models.Case(
+            image_id=duplicate_image.id, name="duplicate", product_category="lanolin",
+        )
+        self.db.add(duplicate_case)
+        self.db.flush()
+        self.db.add_all([
+            models.LayoutBlueprint(case_id=duplicate_case.id, review_status="verified", version=1),
+            models.CaseBusinessContext(
+                case_id=duplicate_case.id, source_fingerprint="test",
+                confirmation_status="verified",
+            ),
+        ])
+        self.db.commit()
+        payload = service.historical_case_candidates(self.db, self.requirement.id)
+        self.assertEqual(payload["candidate_count"], 1)
+        card = payload["candidates"][0]
+        self.assertEqual(card["duplicate_case_ids"], [self.company_case.id, duplicate_case.id])
+        self.assertEqual(card["canonical_case_id"], duplicate_case.id)
+        searched = service.historical_case_candidates(
+            self.db, self.requirement.id, str(self.company_case.id),
+        )["candidates"][0]
+        self.assertEqual(searched["canonical_case_id"], duplicate_case.id)
+
+    def test_historical_candidates_do_not_group_different_sha(self):
+        self.requirement.status = "confirmed"
+        self.requirement.product_category = "lanolin"
+        self.company_case.product_category = "lanolin"
+        other_image = models.Image(
+            url="/uploads/other.png", filename="other.png",
+            source_type="company_published", original_sha256="c" * 64,
+        )
+        self.db.add(other_image)
+        self.db.flush()
+        self.db.add(models.Case(image_id=other_image.id, name="other", product_category="lanolin"))
+        self.db.commit()
+        self.assertEqual(service.historical_case_candidates(self.db, self.requirement.id)["candidate_count"], 2)
+
+    def test_visual_link_requires_confirmation_is_atomic_and_idempotent(self):
+        self.requirement.status = "confirmed"
+        self.requirement.product_category = "lanolin"
+        self.company_case.product_category = "lanolin"
+        self.db.commit()
+        values = [{"case_id": self.company_case.id, "page_role": "comparison", "sequence_index": 1, "adoption_reason": ""}]
+        with self.assertRaises(ValueError):
+            service.link_historical_final_outputs(self.db, self.requirement.id, values, "reviewer", False)
+        self.assertEqual(self.db.query(models.BusinessRequirementCaseLink).count(), 0)
+        first = service.link_historical_final_outputs(self.db, self.requirement.id, values, "reviewer", True)
+        second = service.link_historical_final_outputs(self.db, self.requirement.id, values, "reviewer", True)
+        self.assertEqual(first["created"], 1)
+        self.assertTrue(second["idempotent"])
+        link = self.db.query(models.BusinessRequirementCaseLink).one()
+        self.assertEqual(link.verification_status, "verified")
+        self.assertEqual(link.source_ref, "manual_visual_brief_linking")
+        self.assertEqual(self.db.query(models.BusinessRequirementReviewEvent).filter_by(
+            action="final_output_visual_link_verified",
+        ).count(), 1)
+
+    def test_visual_link_rejects_cross_category(self):
+        self.requirement.status = "confirmed"
+        self.requirement.product_category = "lanolin"
+        self.company_case.product_category = "pump"
+        self.db.commit()
+        values = [{"case_id": self.company_case.id, "page_role": "comparison", "sequence_index": 1}]
+        with self.assertRaises(ValueError):
+            service.link_historical_final_outputs(self.db, self.requirement.id, values, "reviewer", True)
+        self.assertEqual(self.db.query(models.BusinessRequirementCaseLink).count(), 0)
+
+    def test_project_knowledge_hides_verified_but_rejected_final_output(self):
+        link = models.BusinessRequirementCaseLink(
+            requirement_id=self.requirement.id, case_id=self.company_case.id,
+            relation_type="final_output", adoption_status="rejected",
+            verification_status="verified",
+        )
+        self.db.add(link)
+        self.db.commit()
+        self.assertEqual(service.project_knowledge(self.db, self.project.id)["published_cases"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

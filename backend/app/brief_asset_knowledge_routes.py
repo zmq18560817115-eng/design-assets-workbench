@@ -36,6 +36,20 @@ class LinkVerify(BaseModel):
     confirmations: dict[str, bool]
 
 
+class HistoricalLinkItem(BaseModel):
+    case_id: int = Field(ge=1)
+    page_role: str = Field(min_length=1)
+    sequence_index: int = Field(ge=1)
+    adoption_reason: str = ""
+
+
+class HistoricalLinkSubmit(BaseModel):
+    items: list[HistoricalLinkItem] = Field(min_length=1, max_length=20)
+    reviewer: str = Field(min_length=1)
+    confirmation: bool
+    over_ten_confirmed: bool = False
+
+
 async def _file_payload(file: UploadFile, mapping_json: str) -> tuple[bytes, dict[str, str]]:
     if not file.filename:
         raise HTTPException(status_code=422, detail="缺少文件名")
@@ -130,6 +144,34 @@ def export_project_knowledge(project_id: int, db: Session = Depends(get_db)):
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     content = service.knowledge_markdown(data)
     return Response(content=content, media_type="text/markdown; charset=utf-8", headers={"Content-Disposition": f'attachment; filename="project-{project_id}-knowledge.md"'})
+
+
+@router.get("/historical-linking/requirements")
+def list_historical_requirements(db: Session = Depends(get_db)):
+    return service.historical_requirements(db)
+
+
+@router.get("/historical-linking/requirements/{requirement_id}/candidates")
+def list_historical_candidates(
+    requirement_id: int, search: str = "", db: Session = Depends(get_db),
+):
+    try:
+        return service.historical_case_candidates(db, requirement_id, search)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/historical-linking/requirements/{requirement_id}/submit")
+def submit_historical_links(
+    requirement_id: int, payload: HistoricalLinkSubmit, db: Session = Depends(get_db),
+):
+    try:
+        return service.link_historical_final_outputs(
+            db, requirement_id, [item.model_dump() for item in payload.items],
+            payload.reviewer, payload.confirmation, payload.over_ten_confirmed,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.get("/business-requirement-links/existing-candidates")

@@ -8,6 +8,7 @@ import io
 import json
 import re
 import zipfile
+from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
 
@@ -18,6 +19,7 @@ from . import crud, models
 
 RELATION_TYPES = {"selected_reference", "final_output", "revision_before", "rejected"}
 VERIFICATION_STATUSES = {"pending", "verified", "rejected"}
+HISTORICAL_REQUIREMENT_IDS = tuple(range(1, 11))
 IMPORT_FIELDS = [
     "requirement_key", "title", "project_name", "brief_source",
     "product_category", "product_name", "channel", "content_purpose",
@@ -251,6 +253,210 @@ def serialize_link(link: models.BusinessRequirementCaseLink) -> dict[str, Any]:
     return {column.name: getattr(link, column.name) for column in link.__table__.columns}
 
 
+def _local_image_path(url: str | None) -> Path | None:
+    if not url or not url.startswith("/uploads/"):
+        return None
+    return Path(__file__).resolve().parent.parent / "uploads" / url.removeprefix("/uploads/")
+
+
+def _exact_case_sha(case: models.Case) -> str:
+    image = case.image
+    if not image:
+        return ""
+    path = _local_image_path(image.url)
+    if path and path.is_file():
+        digest = hashlib.sha256()
+        with path.open("rb") as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    return str(image.original_sha256 or "").strip().lower()
+
+
+def historical_requirements(db: Session) -> list[dict[str, Any]]:
+    rows = db.query(models.BusinessRequirement).filter(
+        models.BusinessRequirement.id.in_(HISTORICAL_REQUIREMENT_IDS),
+        models.BusinessRequirement.status == "confirmed",
+    ).order_by(models.BusinessRequirement.id).all()
+    return [crud.serialize_business_requirement(row) for row in rows]
+
+
+def _canonical_case(db: Session, cases: list[models.Case]) -> tuple[models.Case, str]:
+    case_ids = [row.id for row in cases]
+    blueprint_ids = {
+        row[0] for row in db.query(models.LayoutBlueprint.case_id).filter(
+            models.LayoutBlueprint.case_id.in_(case_ids),
+            models.LayoutBlueprint.review_status == "verified",
+        ).distinct().all()
+    }
+    context_ids = {
+        row[0] for row in db.query(models.CaseBusinessContext.case_id).filter(
+            models.CaseBusinessContext.case_id.in_(case_ids),
+            models.CaseBusinessContext.confirmation_status == "verified",
+        ).distinct().all()
+    }
+    canonical = min(
+        cases,
+        key=lambda row: (
+            -(2 if row.id in blueprint_ids and row.id in context_ids else 1 if row.id in blueprint_ids else 0),
+            row.id,
+        ),
+    )
+    if canonical.id in blueprint_ids and canonical.id in context_ids:
+        reason = "优先选择同时具有 verified Blueprint 和 verified BusinessContext 的Case"
+    elif canonical.id in blueprint_ids:
+        reason = "优先选择具有 verified Blueprint 的Case"
+    else:
+        reason = "同等条件下选择ID最小的Case"
+    return canonical, reason
+
+
+def historical_case_candidates(
+    db: Session, requirement_id: int, search: str = "",
+) -> dict[str, Any]:
+    requirement = db.get(models.BusinessRequirement, requirement_id)
+    if not requirement or requirement.id not in HISTORICAL_REQUIREMENT_IDS or requirement.status != "confirmed":
+        raise ValueError("仅支持10条已确认历史真实需求")
+    query = db.query(models.Case).join(models.Image, models.Image.id == models.Case.image_id).filter(
+        models.Image.source_type == "company_published",
+        models.Case.product_category == requirement.product_category,
+    )
+    term = search.strip().lower()
+    cases = query.order_by(models.Case.id).all()
+    grouped: dict[str, list[models.Case]] = {}
+    unavailable: list[int] = []
+    for case in cases:
+        exact_sha = _exact_case_sha(case)
+        if not exact_sha:
+            unavailable.append(case.id)
+            exact_sha = f"unavailable:{case.id}"
+        grouped.setdefault(exact_sha, []).append(case)
+    cards = []
+    for exact_sha, duplicates in grouped.items():
+        if term and not any(
+            term in str(row.id) or term in str(row.image.filename or "").lower()
+            for row in duplicates
+        ):
+            continue
+        canonical, reason = _canonical_case(db, duplicates)
+        cards.append({
+            "sha256": "" if exact_sha.startswith("unavailable:") else exact_sha,
+            "canonical_case_id": canonical.id,
+            "canonical_reason": reason,
+            "duplicate_case_ids": [row.id for row in duplicates],
+            "duplicate_count": len(duplicates),
+            "name": canonical.name,
+            "filename": canonical.image.filename,
+            "image_url": canonical.image.url,
+            "product_category": canonical.product_category,
+            "page_role": canonical.page_role or "",
+        })
+    cards.sort(key=lambda item: item["canonical_case_id"])
+    return {
+        "requirement": crud.serialize_business_requirement(requirement),
+        "candidate_count": len(cards),
+        "unhashable_case_ids": unavailable,
+        "candidates": cards,
+    }
+
+
+def link_historical_final_outputs(
+    db: Session, requirement_id: int, items: list[dict[str, Any]], reviewer: str,
+    confirmation: bool, over_ten_confirmed: bool = False,
+) -> dict[str, Any]:
+    requirement = db.get(models.BusinessRequirement, requirement_id)
+    if not requirement or requirement.id not in HISTORICAL_REQUIREMENT_IDS or requirement.status != "confirmed":
+        raise ValueError("仅支持10条已确认历史真实需求")
+    reviewer = reviewer.strip()
+    if not confirmation:
+        raise ValueError("必须勾选最终发布稿确认声明")
+    if not reviewer:
+        raise ValueError("必须填写审核人")
+    if not items or len(items) > 20:
+        raise ValueError("每个需求请选择1至20张最终发布图片")
+    if len(items) > 10 and not over_ten_confirmed:
+        raise ValueError("选择超过10张图片，必须完成二次确认")
+    case_ids = [int(item.get("case_id") or 0) for item in items]
+    if len(case_ids) != len(set(case_ids)) or any(case_id <= 0 for case_id in case_ids):
+        raise ValueError("提交中存在重复或无效Case")
+    now = dt.datetime.utcnow()
+    created = updated = events = 0
+    try:
+        candidate_data = historical_case_candidates(db, requirement_id)
+        candidate_by_id = {item["canonical_case_id"]: item for item in candidate_data["candidates"]}
+        for item, case_id in zip(items, case_ids):
+            case = db.get(models.Case, case_id)
+            card = candidate_by_id.get(case_id)
+            if not case or not card:
+                raise ValueError(f"Case {case_id}不是当前需求的规范候选Case")
+            if not case.image or case.image.source_type != "company_published":
+                raise ValueError(f"Case {case_id}不是公司成品")
+            if case.product_category != requirement.product_category:
+                raise ValueError(f"Case {case_id}与需求产品品类不一致")
+            page_role = str(item.get("page_role") or "").strip()
+            sequence_index = item.get("sequence_index")
+            if not page_role or not isinstance(sequence_index, int) or sequence_index < 1:
+                raise ValueError(f"Case {case_id}缺少合法页面角色或图片顺序")
+            adoption_reason = str(item.get("adoption_reason") or "").strip()
+            existing = db.query(models.BusinessRequirementCaseLink).filter_by(
+                requirement_id=requirement_id, case_id=case_id, relation_type="final_output",
+            ).first()
+            canonical_note = (
+                f"精确SHA重复Case：{card['duplicate_case_ids']}；规范Case {case_id}；"
+                f"选择依据：{card['canonical_reason']}"
+            )
+            if existing:
+                unchanged = (
+                    existing.page_role == page_role
+                    and existing.sequence_index == sequence_index
+                    and existing.adoption_status == "adopted"
+                    and existing.adoption_reason == adoption_reason
+                    and existing.reviewer == reviewer
+                    and existing.source_ref == "manual_visual_brief_linking"
+                    and existing.verification_status == "verified"
+                )
+                if unchanged:
+                    continue
+                previous = json.dumps(serialize_link(existing), ensure_ascii=False, default=str)
+                existing.page_role = page_role
+                existing.sequence_index = sequence_index
+                existing.adoption_status = "adopted"
+                existing.adoption_reason = adoption_reason
+                existing.reviewer = reviewer
+                existing.source_ref = "manual_visual_brief_linking"
+                existing.verification_status = "verified"
+                existing.verified_at = now
+                _event(db, requirement_id, "final_output_visual_link_updated", reviewer,
+                       ["page_role", "sequence_index", "adoption_reason"], f"{canonical_note}；前一状态：{previous}")
+                updated += 1
+                events += 1
+            else:
+                db.add(models.BusinessRequirementCaseLink(
+                    requirement_id=requirement_id, case_id=case_id,
+                    relation_type="final_output", page_role=page_role,
+                    sequence_index=sequence_index, adoption_status="adopted",
+                    adoption_reason=adoption_reason, reviewer=reviewer,
+                    source_ref="manual_visual_brief_linking",
+                    verification_status="verified", verified_at=now,
+                ))
+                _event(db, requirement_id, "final_output_visual_link_verified", reviewer,
+                       ["case_link", "verification_status"], canonical_note)
+                created += 1
+                events += 1
+        db.commit()
+        return {
+            "created": created, "updated": updated, "events": events,
+            "idempotent": created == updated == events == 0,
+            "project_id": requirement.project_id,
+            "links": [serialize_link(row) for row in db.query(models.BusinessRequirementCaseLink).filter_by(
+                requirement_id=requirement_id, relation_type="final_output",
+            ).order_by(models.BusinessRequirementCaseLink.sequence_index, models.BusinessRequirementCaseLink.id).all()],
+        }
+    except Exception:
+        db.rollback()
+        raise
+
+
 def create_link(db: Session, requirement_id: int, case_id: int, values: dict[str, Any]) -> models.BusinessRequirementCaseLink:
     requirement = db.get(models.BusinessRequirement, requirement_id)
     case = db.get(models.Case, case_id)
@@ -345,7 +551,11 @@ def project_knowledge(db: Session, project_id: int) -> dict[str, Any]:
         } if case.image else None
         case_data["tags"] = [{"id": tag.id, "name": tag.name, "category": tag.category} for tag in case.tags]
         cases.append({"link": serialize_link(link), "case": case_data, "blueprint": {"id": blueprint.id, "version": blueprint.version, "reading_flow": blueprint.reading_flow, "information_density": blueprint.information_density, "module_count": blueprint.module_count} if blueprint else None, "context": {"content_purpose": context.content_purpose, "channel": context.channel, "page_role": context.page_role, "evidence_strength": context.evidence_strength, "reviewer": context.reviewer} if context else None, "keep_methods": _json(review.keep_reasons, []) if review else [], "avoid_issues": _json(review.avoid_reasons, []) if review else []})
-    published = [row for row in cases if row["link"]["relation_type"] == "final_output"]
+    published = [
+        row for row in cases
+        if row["link"]["relation_type"] == "final_output"
+        and row["link"]["adoption_status"] == "adopted"
+    ]
     return {
         "project": {"id": project.id, "name": project.name, "description": project.description},
         "requirements": [crud.serialize_business_requirement(row) for row in requirements],

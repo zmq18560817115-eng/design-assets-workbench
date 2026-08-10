@@ -375,6 +375,26 @@ export interface RequirementCaseLink {
   verified_at: string | null;
 }
 
+export interface HistoricalCaseCandidate {
+  sha256: string;
+  canonical_case_id: number;
+  canonical_reason: string;
+  duplicate_case_ids: number[];
+  duplicate_count: number;
+  name: string;
+  filename: string;
+  image_url: string;
+  product_category: string;
+  page_role: string;
+}
+
+export interface HistoricalCandidatesResponse {
+  requirement: BusinessRequirement;
+  candidate_count: number;
+  unhashable_case_ids: number[];
+  candidates: HistoricalCaseCandidate[];
+}
+
 export interface ProjectKnowledge {
   project: { id: number; name: string; description: string };
   requirements: BusinessRequirement[];
@@ -849,6 +869,19 @@ export const api = {
     fetch(`/api/business-requirement-case-links/${linkId}/verify`, {
       method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
     }).then((r) => j<RequirementCaseLink>(r)),
+  historicalLinkingRequirements: () =>
+    fetch("/api/historical-linking/requirements", { cache: "no-store" })
+      .then((r) => j<BusinessRequirement[]>(r)),
+  historicalLinkingCandidates: (requirementId: number, search = "") => {
+    const params = new URLSearchParams();
+    if (search) params.set("search", search);
+    return fetch(`/api/historical-linking/requirements/${requirementId}/candidates?${params}`, { cache: "no-store" })
+      .then((r) => j<HistoricalCandidatesResponse>(r));
+  },
+  submitHistoricalLinks: (requirementId: number, payload: Record<string, unknown>) =>
+    fetch(`/api/historical-linking/requirements/${requirementId}/submit`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+    }).then((r) => j<{ created: number; updated: number; events: number; idempotent: boolean; project_id: number | null; links: RequirementCaseLink[] }>(r)),
   projectKnowledge: (projectId: number | string) =>
     fetch(`/api/projects/${projectId}/knowledge`, { cache: "no-store" })
       .then((r) => j<ProjectKnowledge>(r)),
