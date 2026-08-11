@@ -26,13 +26,27 @@ test("brief import and project knowledge pages expose guarded workflow", () => {
   const importPage = read("app/requirements/import/page.tsx");
   const knowledgePage = read("app/projects/[project_id]/knowledge/page.tsx");
   const linkPage = read("app/requirements/[id]/case-links/page.tsx");
-  assert.match(importPage, /Dry-run/);
+  assert.match(importPage, /导入前预览/);
   assert.match(importPage, /template\.xlsx/);
   assert.match(importPage, /has_blocking_errors/);
   assert.match(knowledgePage, /knowledge\.md/);
   assert.match(knowledgePage, /published_cases/);
   assert.match(linkPage, /final_output/);
   assert.match(linkPage, /confirmations/);
+});
+
+test("daily entry points use isolated APIs and knowledge cards recover from failures", () => {
+  const api = read("lib/api.ts");
+  const requirements = read("app/requirements/page.tsx");
+  const projects = read("app/projects/page.tsx");
+  const knowledge = read("app/projects/[project_id]/knowledge/page.tsx");
+  assert.match(api, /daily\/business-requirements/);
+  assert.match(api, /daily\/knowledge-projects/);
+  assert.match(requirements, /dailyBusinessRequirements/);
+  assert.match(projects, /knowledgeProjects/);
+  assert.match(knowledge, /加载时间超过5秒/);
+  assert.match(knowledge, /重新加载/);
+  assert.match(knowledge, /loading="lazy"/);
 });
 
 test("dashboard contains only daily workflow tasks", () => {

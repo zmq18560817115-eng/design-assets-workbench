@@ -132,6 +132,16 @@ def list_links(requirement_id: int, db: Session = Depends(get_db)):
     return [service.serialize_link(row) for row in db.query(models.BusinessRequirementCaseLink).filter_by(requirement_id=requirement_id).order_by(models.BusinessRequirementCaseLink.id).all()]
 
 
+@router.get("/daily/business-requirements")
+def list_daily_requirements(db: Session = Depends(get_db)):
+    return service.daily_requirements(db)
+
+
+@router.get("/daily/knowledge-projects")
+def list_knowledge_projects(db: Session = Depends(get_db)):
+    return service.knowledge_projects(db)
+
+
 @router.post("/business-requirements/{requirement_id}/case-links")
 def create_link(requirement_id: int, payload: LinkCreate, db: Session = Depends(get_db)):
     try:

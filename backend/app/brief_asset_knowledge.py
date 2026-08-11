@@ -13,7 +13,8 @@ from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree as ET
 
-from sqlalchemy.orm import Session
+from sqlalchemy import exists
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from . import crud, models
 from .business_contract import PAGE_ROLES
@@ -21,7 +22,6 @@ from .business_contract import PAGE_ROLES
 
 RELATION_TYPES = {"selected_reference", "final_output", "revision_before", "rejected"}
 VERIFICATION_STATUSES = {"pending", "verified", "rejected"}
-HISTORICAL_REQUIREMENT_IDS = tuple(range(1, 11))
 PAGE_ROLE_LABELS = {
     "cover_hook": "封面引导",
     "problem_statement": "问题提出",
@@ -107,6 +107,74 @@ def _mapped(row: dict[str, str], mapping: dict[str, str]) -> dict[str, str]:
 def _requirement_key(requirement: models.BusinessRequirement) -> str:
     payload = _json(requirement.brief_source, {})
     return str(payload.get("requirement_key") or "") if isinstance(payload, dict) else ""
+
+
+def _is_traceable_import(requirement: models.BusinessRequirement) -> bool:
+    """Identify a business import from provenance metadata, never from its title."""
+    payload = _json(requirement.brief_source, {})
+    return bool(
+        isinstance(payload, dict)
+        and payload.get("requirement_key")
+        and payload.get("source_file")
+        and payload.get("source_file_sha256")
+    )
+
+
+def _is_traceable_brief(requirement: models.BusinessRequirement | None) -> bool:
+    return bool(requirement and str(requirement.brief_source or "").strip())
+
+
+def _qualified_final_output_exists():
+    return exists().where(
+        models.BusinessRequirementCaseLink.requirement_id == models.BusinessRequirement.id,
+        models.BusinessRequirementCaseLink.relation_type == "final_output",
+        models.BusinessRequirementCaseLink.verification_status == "verified",
+        models.BusinessRequirementCaseLink.adoption_status == "adopted",
+        models.BusinessRequirementCaseLink.is_current.is_(True),
+        exists().where(
+            models.Case.id == models.BusinessRequirementCaseLink.case_id,
+            exists().where(
+                models.Image.id == models.Case.image_id,
+                models.Image.source_type == "company_published",
+            ),
+        ),
+    )
+
+
+def daily_requirements(db: Session) -> list[dict[str, Any]]:
+    """Daily designer queue: established real briefs plus traceable imported drafts."""
+    rows = db.query(models.BusinessRequirement).filter(
+        models.BusinessRequirement.brief_source != "",
+    ).order_by(
+        models.BusinessRequirement.updated_at.desc(),
+        models.BusinessRequirement.id.desc(),
+    ).all()
+    qualified_ids = {
+        row[0] for row in db.query(models.BusinessRequirement.id).filter(
+            _qualified_final_output_exists(),
+        ).all()
+    }
+    visible = [row for row in rows if row.id in qualified_ids or _is_traceable_import(row)]
+    return [crud.serialize_business_requirement(row) for row in visible]
+
+
+def knowledge_projects(db: Session) -> list[dict[str, Any]]:
+    rows = db.query(models.Project).join(
+        models.BusinessRequirement,
+        models.BusinessRequirement.project_id == models.Project.id,
+    ).filter(
+        models.BusinessRequirement.brief_source != "",
+        _qualified_final_output_exists(),
+    ).distinct().order_by(models.Project.id).all()
+    return [
+        {
+            "id": row.id,
+            "name": row.name,
+            "description": row.description,
+            "knowledge_url": f"/api/projects/{row.id}/knowledge",
+        }
+        for row in rows
+    ]
 
 
 def _find_requirement(db: Session, key: str) -> models.BusinessRequirement | None:
@@ -289,8 +357,9 @@ def _exact_case_sha(case: models.Case) -> str:
 
 def historical_requirements(db: Session) -> list[dict[str, Any]]:
     rows = db.query(models.BusinessRequirement).filter(
-        models.BusinessRequirement.id.in_(HISTORICAL_REQUIREMENT_IDS),
         models.BusinessRequirement.status == "confirmed",
+        models.BusinessRequirement.brief_source != "",
+        _qualified_final_output_exists(),
     ).order_by(models.BusinessRequirement.id).all()
     return [crud.serialize_business_requirement(row) for row in rows]
 
@@ -329,7 +398,7 @@ def historical_case_candidates(
     db: Session, requirement_id: int, search: str = "",
 ) -> dict[str, Any]:
     requirement = db.get(models.BusinessRequirement, requirement_id)
-    if not requirement or requirement.id not in HISTORICAL_REQUIREMENT_IDS or requirement.status != "confirmed":
+    if not _is_traceable_brief(requirement) or requirement.status != "confirmed":
         raise ValueError("仅支持10条已确认历史真实需求")
     query = db.query(models.Case).join(models.Image, models.Image.id == models.Case.image_id).filter(
         models.Image.source_type == "company_published",
@@ -673,7 +742,7 @@ def link_historical_final_outputs(
     confirmation: bool, over_ten_confirmed: bool = False,
 ) -> dict[str, Any]:
     requirement = db.get(models.BusinessRequirement, requirement_id)
-    if not requirement or requirement.id not in HISTORICAL_REQUIREMENT_IDS or requirement.status != "confirmed":
+    if not _is_traceable_brief(requirement) or requirement.status != "confirmed":
         raise ValueError("仅支持10条已确认历史真实需求")
     reviewer = reviewer.strip()
     if not confirmation:
@@ -791,7 +860,7 @@ def replace_historical_final_outputs(
     replacement_reason: str, confirmation: bool,
 ) -> dict[str, Any]:
     requirement = db.get(models.BusinessRequirement, requirement_id)
-    if not requirement or requirement.id not in HISTORICAL_REQUIREMENT_IDS or requirement.status != "confirmed":
+    if not _is_traceable_brief(requirement) or requirement.status != "confirmed":
         raise ValueError("仅支持10条已确认历史真实需求")
     reviewer = reviewer.strip()
     replacement_reason = replacement_reason.strip()
@@ -978,20 +1047,64 @@ def project_knowledge(db: Session, project_id: int) -> dict[str, Any]:
     project = db.get(models.Project, project_id)
     if not project:
         raise ValueError("项目不存在")
-    requirements = db.query(models.BusinessRequirement).filter_by(project_id=project_id).order_by(models.BusinessRequirement.id).all()
+    traceable_requirements = db.query(models.BusinessRequirement).filter(
+        models.BusinessRequirement.project_id == project_id,
+        models.BusinessRequirement.brief_source != "",
+    ).order_by(models.BusinessRequirement.id).all()
+    traceable_ids = [row.id for row in traceable_requirements]
+    qualified_ids = {
+        row[0] for row in db.query(models.BusinessRequirement.id).filter(
+        models.BusinessRequirement.id.in_(traceable_ids),
+        _qualified_final_output_exists(),
+    ).all()
+    }
+    requirements = [row for row in traceable_requirements if row.id in qualified_ids]
+    if not requirements:
+        requirements = traceable_requirements
     requirement_ids = [row.id for row in requirements]
-    links = [] if not requirement_ids else db.query(models.BusinessRequirementCaseLink).filter(
+    links = db.query(models.BusinessRequirementCaseLink).filter(
         models.BusinessRequirementCaseLink.requirement_id.in_(requirement_ids),
         models.BusinessRequirementCaseLink.verification_status == "verified",
         models.BusinessRequirementCaseLink.is_current.is_(True),
     ).order_by(models.BusinessRequirementCaseLink.sequence_index, models.BusinessRequirementCaseLink.id).all()
+    case_ids = list({row.case_id for row in links})
+    case_map = {
+        row.id: row for row in db.query(models.Case).options(
+            joinedload(models.Case.image),
+            selectinload(models.Case.tags),
+        ).filter(models.Case.id.in_(case_ids)).all()
+    }
+    blueprints = {}
+    for row in db.query(models.LayoutBlueprint).filter(
+        models.LayoutBlueprint.case_id.in_(case_ids),
+        models.LayoutBlueprint.review_status == "verified",
+    ).order_by(models.LayoutBlueprint.case_id, models.LayoutBlueprint.version.desc(), models.LayoutBlueprint.id.desc()).all():
+        blueprints.setdefault(row.case_id, row)
+    contexts = {
+        row.case_id: row for row in db.query(models.CaseBusinessContext).filter(
+            models.CaseBusinessContext.case_id.in_(case_ids),
+            models.CaseBusinessContext.confirmation_status == "verified",
+        ).all()
+    }
+    reviews = {}
+    for row in db.query(models.CaseReview).filter(
+        models.CaseReview.case_id.in_(case_ids),
+    ).order_by(models.CaseReview.case_id, models.CaseReview.id.desc()).all():
+        reviews.setdefault(row.case_id, row)
     cases = []
     for link in links:
-        case = db.get(models.Case, link.case_id)
-        blueprint = db.query(models.LayoutBlueprint).filter_by(case_id=case.id, review_status="verified").order_by(models.LayoutBlueprint.version.desc(), models.LayoutBlueprint.id.desc()).first()
-        context = db.query(models.CaseBusinessContext).filter_by(case_id=case.id, confirmation_status="verified").first()
-        review = db.query(models.CaseReview).filter_by(case_id=case.id).order_by(models.CaseReview.id.desc()).first()
-        case_data = crud.serialize_case(case)
+        case = case_map[link.case_id]
+        blueprint = blueprints.get(case.id)
+        context = contexts.get(case.id)
+        review = reviews.get(case.id)
+        case_data = {
+            "id": case.id,
+            "name": case.name,
+            "product_category": case.product_category,
+            "content_purpose": case.content_purpose,
+            "page_role": case.page_role,
+            "brief_ref": case.brief_ref,
+        }
         case_data["image"] = {
             "id": case.image.id,
             "url": case.image.url,

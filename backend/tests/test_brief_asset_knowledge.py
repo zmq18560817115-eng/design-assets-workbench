@@ -76,6 +76,29 @@ class BriefAssetKnowledgeTest(unittest.TestCase):
         self.assertEqual(self.db.query(models.BusinessRequirementCaseLink).filter_by(requirement_id=imported.id).count(), 1)
         self.assertEqual(self.db.query(models.BusinessRequirementReviewEvent).filter_by(requirement_id=imported.id).count(), 2)
 
+    def test_daily_entries_use_provenance_and_verified_final_output(self):
+        test_record = models.BusinessRequirement(title="P3需求-不可见", status="confirmed", brief_source="")
+        source_only = models.BusinessRequirement(
+            title="旧来源但未形成业务闭环", status="confirmed",
+            brief_source=json.dumps({"source_type": "feishu_document", "url": "https://example.invalid"}),
+        )
+        self.requirement.status = "confirmed"
+        self.db.add_all([test_record, source_only, models.BusinessRequirementCaseLink(
+            requirement_id=self.requirement.id, case_id=self.company_case.id,
+            relation_type="final_output", page_role="product_display", sequence_index=1,
+            adoption_status="adopted", adoption_reason="实际采用", reviewer="审核人",
+            verification_status="verified", is_current=True,
+        )])
+        self.db.commit()
+
+        daily = service.daily_requirements(self.db)
+        self.assertEqual([row["id"] for row in daily], [self.requirement.id])
+        projects = service.knowledge_projects(self.db)
+        self.assertEqual([row["id"] for row in projects], [self.project.id])
+
+        service.execute_import(self.db, "brief.csv", self.csv(key="new-draft", relation="selected_reference"))
+        self.assertIn("导入需求", [row["title"] for row in service.daily_requirements(self.db)])
+
     def test_exact_matching_only_and_batch_block(self):
         preview = service.preview_import(self.db, "brief.csv", self.csv(filename="final"))
         self.assertTrue(preview["has_blocking_errors"])

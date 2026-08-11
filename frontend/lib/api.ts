@@ -892,6 +892,14 @@ export const api = {
     fetch("/api/business-requirements", { cache: "no-store" }).then((r) =>
       j<BusinessRequirement[]>(r)
     ),
+  dailyBusinessRequirements: () =>
+    fetch("/api/daily/business-requirements", { cache: "no-store" }).then((r) =>
+      j<BusinessRequirement[]>(r)
+    ),
+  knowledgeProjects: () =>
+    fetch("/api/daily/knowledge-projects", { cache: "no-store" }).then((r) =>
+      j<Array<{ id: number; name: string; description?: string; knowledge_url: string }>>(r)
+    ),
   previewRequirementImport: (file: File, mapping: Record<string, string> = {}) => {
     const body = new FormData();
     body.append("file", file);
