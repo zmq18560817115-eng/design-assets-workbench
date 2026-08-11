@@ -375,13 +375,13 @@ class BriefAssetKnowledgeTest(unittest.TestCase):
             requirement_id=2, action="final_output_page_role_confirmed",
         ).count(), event_count)
 
-    def test_page_role_review_route_and_chinese_knowledge_label(self):
-        self.requirement.id = 2
+    def test_page_role_review_route_is_general_and_chinese_knowledge_label(self):
+        self.requirement.id = 5
         self.requirement.status = "confirmed"
         self.requirement.product_category = "lanolin"
         self.company_case.product_category = "lanolin"
         link = models.BusinessRequirementCaseLink(
-            requirement_id=2, case_id=self.company_case.id, relation_type="final_output",
+            requirement_id=5, case_id=self.company_case.id, relation_type="final_output",
             page_role="other", sequence_index=1, adoption_status="adopted",
             reviewer="张茗淇", verification_status="verified",
             verified_at=dt.datetime(2026, 1, 1), is_current=True,
@@ -392,10 +392,10 @@ class BriefAssetKnowledgeTest(unittest.TestCase):
         app.include_router(router)
         app.dependency_overrides[get_db] = lambda: self.db
         client = TestClient(app)
-        response = client.get("/api/historical-linking/requirements/2/page-role-review")
+        response = client.get("/api/historical-linking/requirements/5/page-role-review")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()["item_count"], 1)
-        saved = client.post("/api/historical-linking/requirements/2/page-role-review", json={
+        saved = client.post("/api/historical-linking/requirements/5/page-role-review", json={
             "reviewer": "张茗淇", "confirmation": True, "notes": "核对完成",
             "items": [{"relation_id": link.id, "page_role": "cover_hook", "other_reason": ""}],
         })

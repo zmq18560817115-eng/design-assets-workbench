@@ -22,7 +22,6 @@ from .business_contract import PAGE_ROLES
 RELATION_TYPES = {"selected_reference", "final_output", "revision_before", "rejected"}
 VERIFICATION_STATUSES = {"pending", "verified", "rejected"}
 HISTORICAL_REQUIREMENT_IDS = tuple(range(1, 11))
-FINAL_OUTPUT_ROLE_REVIEW_REQUIREMENT_IDS = (2, 3, 9)
 PAGE_ROLE_LABELS = {
     "cover_hook": "封面引导",
     "problem_statement": "问题提出",
@@ -448,10 +447,8 @@ def _suggest_page_role(
 
 
 def final_output_page_role_review(db: Session, requirement_id: int) -> dict[str, Any]:
-    if requirement_id not in FINAL_OUTPUT_ROLE_REVIEW_REQUIREMENT_IDS:
-        raise ValueError("页面角色审核仅开放需求2、3、9")
     requirement = db.get(models.BusinessRequirement, requirement_id)
-    if not requirement:
+    if not requirement or requirement.status != "confirmed":
         raise ValueError("业务需求不存在")
     links = db.query(models.BusinessRequirementCaseLink).filter_by(
         requirement_id=requirement_id,
@@ -463,6 +460,8 @@ def final_output_page_role_review(db: Session, requirement_id: int) -> dict[str,
         models.BusinessRequirementCaseLink.sequence_index,
         models.BusinessRequirementCaseLink.id,
     ).all()
+    if not links:
+        raise ValueError("该需求没有当前有效的已确认最终发布图片")
     items = []
     for link in links:
         case = db.get(models.Case, link.case_id)
@@ -517,8 +516,9 @@ def confirm_final_output_page_roles(
     confirmation: bool,
     notes: str = "",
 ) -> dict[str, Any]:
-    if requirement_id not in FINAL_OUTPUT_ROLE_REVIEW_REQUIREMENT_IDS:
-        raise ValueError("页面角色审核仅开放需求2、3、9")
+    requirement = db.get(models.BusinessRequirement, requirement_id)
+    if not requirement or requirement.status != "confirmed":
+        raise ValueError("业务需求不存在")
     reviewer = reviewer.strip()
     if not reviewer:
         raise ValueError("审核人不能为空")

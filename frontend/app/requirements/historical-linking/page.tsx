@@ -87,16 +87,23 @@ export default function HistoricalLinkingPage() {
     setRoleConfirmed(false);
     setRoleNotes("");
     setRoleMessage("");
-    api.historicalLinkingCandidates(activeId).then(setData).catch((cause) => setError(cause.message));
-    if ([2, 3, 9].includes(activeId)) {
-      api.finalOutputPageRoleReview(activeId).then((review) => {
+    api.historicalLinkingCandidates(activeId).then(async (response) => {
+      setData(response);
+      const needsRoleReview = response.final_output_state.batches
+        .flatMap((batch) => batch.items)
+        .some((item) => item.link.is_current
+          && item.link.verification_status === "verified"
+          && item.link.adoption_status === "adopted"
+          && (!item.link.page_role || item.link.page_role === "other"));
+      if (needsRoleReview) {
+        const review = await api.finalOutputPageRoleReview(activeId);
         setRoleReview(review);
         setRoleDrafts(Object.fromEntries(review.items.map((item) => [item.relation_id, {
           page_role: "",
           other_reason: "",
         }])));
-      }).catch((cause) => setError(cause.message));
-    }
+      }
+    }).catch((cause) => setError(cause.message));
   }, [activeId]);
 
   const visible = useMemo(() => {

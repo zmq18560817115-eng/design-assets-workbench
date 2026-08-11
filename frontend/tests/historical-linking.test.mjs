@@ -48,8 +48,11 @@ test("custom conflict selection enforces count, unique order, and business page 
   }
 });
 
-test("final output role review is limited, explicit, and keeps suggestions advisory", () => {
-  assert.match(page, /\[2, 3, 9\]\.includes\(activeId\)/);
+test("final output role review is data-driven, explicit, and keeps suggestions advisory", () => {
+  assert.doesNotMatch(page, /\[2, 3, 9\]\.includes\(activeId\)/);
+  assert.match(page, /needsRoleReview/);
+  assert.match(page, /item\.link\.is_current/);
+  assert.match(page, /item\.link\.page_role === "other"/);
   assert.match(page, /finalOutputPageRoleReview/);
   assert.match(page, /\u9875\u9762\u89d2\u8272\u5f85\u786e\u8ba4/);
   assert.match(page, /\u7cfb\u7edf\u5efa\u8bae\u4ec5\u4f9b\u53c2\u8003/);
