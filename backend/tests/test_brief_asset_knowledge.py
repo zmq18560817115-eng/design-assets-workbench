@@ -90,13 +90,13 @@ class BriefAssetKnowledgeTest(unittest.TestCase):
 
     def test_pending_hidden_then_verified_knowledge_and_markdown(self):
         link = service.create_link(self.db, self.requirement.id, self.company_case.id, {
-            "relation_type": "final_output", "page_role": "参数对比",
+            "relation_type": "final_output", "page_role": "parameter_comparison",
             "sequence_index": 1, "adoption_status": "adopted",
             "adoption_reason": "最终采用", "reviewer": "张茗淇",
         })
         self.assertEqual(service.project_knowledge(self.db, self.project.id)["published_cases"], [])
         verify_values = {
-            "page_role": "参数对比", "sequence_index": 1,
+            "page_role": "parameter_comparison", "sequence_index": 1,
             "adoption_status": "adopted", "adoption_reason": "最终采用",
             "reviewer": "张茗淇",
             "confirmations": {"brief_image_match": True, "page_role": True, "sequence": True, "adoption_status": True, "adoption_reason": True},
@@ -250,7 +250,7 @@ class BriefAssetKnowledgeTest(unittest.TestCase):
         self.assertEqual(state["target_count"], 9)
 
         values = [
-            {"case_id": case.id, "page_role": "other", "sequence_index": index, "adoption_reason": ""}
+            {"case_id": case.id, "page_role": "parameter_comparison", "sequence_index": index, "adoption_reason": ""}
             for index, case in enumerate(first, 1)
         ]
         for invalid in (
@@ -294,7 +294,7 @@ class BriefAssetKnowledgeTest(unittest.TestCase):
         self.requirement.product_category = "lanolin"
         self.company_case.product_category = "lanolin"
         values = [{
-            "case_id": self.company_case.id, "page_role": "other",
+            "case_id": self.company_case.id, "page_role": "product_display",
             "sequence_index": 1, "adoption_reason": "",
         }]
         service.link_historical_final_outputs(
@@ -304,10 +304,104 @@ class BriefAssetKnowledgeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "替换现有结果"):
             service.link_historical_final_outputs(
                 self.db, self.requirement.id,
-                [{"case_id": other.id, "page_role": "other", "sequence_index": 1}],
+                [{"case_id": other.id, "page_role": "product_display", "sequence_index": 1}],
                 "张茗淇", True,
             )
         self.assertEqual(self.db.query(models.BusinessRequirementCaseLink).count(), 1)
+
+    def test_final_output_page_role_review_is_strict_atomic_and_idempotent(self):
+        self.requirement.id = 2
+        self.requirement.status = "confirmed"
+        self.requirement.product_category = "lanolin"
+        self.company_case.product_category = "lanolin"
+        cases = [self.company_case, *self._company_cases(2, "role-review")]
+        for index, case in enumerate(cases, 1):
+            self.db.add(models.BusinessRequirementCaseLink(
+                requirement_id=2, case_id=case.id, relation_type="final_output",
+                page_role="other", sequence_index=index, adoption_status="adopted",
+                reviewer="张茗淇", verification_status="verified",
+                verified_at=dt.datetime(2026, 1, 1), is_current=True,
+            ))
+        old = models.BusinessRequirementCaseLink(
+            requirement_id=2, case_id=self.external_case.id, relation_type="final_output",
+            page_role="other", sequence_index=1, adoption_status="not_adopted",
+            reviewer="张茗淇", verification_status="verified", is_current=False,
+        )
+        self.db.add(old)
+        self.db.commit()
+
+        review = service.final_output_page_role_review(self.db, 2)
+        self.assertEqual(review["item_count"], 3)
+        self.assertNotIn(old.id, [item["relation_id"] for item in review["items"]])
+        items = [
+            {"relation_id": review["items"][0]["relation_id"], "page_role": "cover_hook", "other_reason": ""},
+            {"relation_id": review["items"][1]["relation_id"], "page_role": "product_display", "other_reason": ""},
+            {"relation_id": review["items"][2]["relation_id"], "page_role": "conclusion", "other_reason": ""},
+        ]
+        for invalid, reviewer, confirmation in (
+            ([{**item, "page_role": "other", "other_reason": ""} for item in items], "张茗淇", True),
+            ([{**item, "page_role": "other", "other_reason": "说明"} for item in items], "张茗淇", True),
+            (items, "", True),
+            (items, "张茗淇", False),
+            (items[:-1], "张茗淇", True),
+        ):
+            with self.assertRaises(ValueError):
+                service.confirm_final_output_page_roles(
+                    self.db, 2, invalid, reviewer, confirmation,
+                )
+        self.assertTrue(all(row.page_role == "other" for row in self.db.query(
+            models.BusinessRequirementCaseLink,
+        ).filter_by(requirement_id=2, is_current=True)))
+
+        result = service.confirm_final_output_page_roles(
+            self.db, 2, items, "张茗淇", True, "逐张核对",
+        )
+        self.assertEqual(result["updated"], 3)
+        self.assertEqual(result["events"], 3)
+        self.assertEqual(old.page_role, "other")
+        self.assertEqual([row.sequence_index for row in self.db.query(
+            models.BusinessRequirementCaseLink,
+        ).filter_by(requirement_id=2, is_current=True).order_by(
+            models.BusinessRequirementCaseLink.sequence_index,
+        )], [1, 2, 3])
+        event_count = self.db.query(models.BusinessRequirementReviewEvent).filter_by(
+            requirement_id=2, action="final_output_page_role_confirmed",
+        ).count()
+        repeated = service.confirm_final_output_page_roles(
+            self.db, 2, items, "张茗淇", True, "逐张核对",
+        )
+        self.assertTrue(repeated["idempotent"])
+        self.assertEqual(self.db.query(models.BusinessRequirementReviewEvent).filter_by(
+            requirement_id=2, action="final_output_page_role_confirmed",
+        ).count(), event_count)
+
+    def test_page_role_review_route_and_chinese_knowledge_label(self):
+        self.requirement.id = 2
+        self.requirement.status = "confirmed"
+        self.requirement.product_category = "lanolin"
+        self.company_case.product_category = "lanolin"
+        link = models.BusinessRequirementCaseLink(
+            requirement_id=2, case_id=self.company_case.id, relation_type="final_output",
+            page_role="other", sequence_index=1, adoption_status="adopted",
+            reviewer="张茗淇", verification_status="verified",
+            verified_at=dt.datetime(2026, 1, 1), is_current=True,
+        )
+        self.db.add(link)
+        self.db.commit()
+        app = FastAPI()
+        app.include_router(router)
+        app.dependency_overrides[get_db] = lambda: self.db
+        client = TestClient(app)
+        response = client.get("/api/historical-linking/requirements/2/page-role-review")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["item_count"], 1)
+        saved = client.post("/api/historical-linking/requirements/2/page-role-review", json={
+            "reviewer": "张茗淇", "confirmation": True, "notes": "核对完成",
+            "items": [{"relation_id": link.id, "page_role": "cover_hook", "other_reason": ""}],
+        })
+        self.assertEqual(saved.status_code, 200)
+        markdown = service.knowledge_markdown(service.project_knowledge(self.db, self.project.id))
+        self.assertIn("页面角色：封面引导", markdown)
 
     def test_conflict_preview_route_returns_http_200(self):
         self.requirement.status = "confirmed"

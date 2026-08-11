@@ -43,7 +43,18 @@ test("conflicting published batches require an explicit replacement preview", ()
 test("custom conflict selection enforces count, unique order, and business page roles", () => {
   assert.match(page, /selections\.length !== targetCount/);
   assert.match(page, /new Set\(selections\.map/);
-  for (const label of ["封面引导", "选购说明", "产品展示", "功能说明", "参数对比", "使用说明", "服务保障", "总结", "其他"]) {
+  for (const label of ["封面引导", "问题提出", "产品展示", "功能说明", "参数对比", "使用步骤", "服务保障", "总结", "行动引导", "其他"]) {
     assert.match(page, new RegExp(label));
   }
+});
+
+test("final output role review is limited, explicit, and keeps suggestions advisory", () => {
+  assert.match(page, /\[2, 3, 9\]\.includes\(activeId\)/);
+  assert.match(page, /finalOutputPageRoleReview/);
+  assert.match(page, /\u9875\u9762\u89d2\u8272\u5f85\u786e\u8ba4/);
+  assert.match(page, /\u7cfb\u7edf\u5efa\u8bae\u4ec5\u4f9b\u53c2\u8003/);
+  assert.match(page, /page_role: ""/);
+  assert.match(page, /\u5df2\u6838\u5bf9\u56fe\u7247\u5185\u5bb9\u4e0e\u771f\u5b9eBrief/);
+  assert.match(page, /roleReviewComplete/);
+  assert.match(page, /draft\.page_role !== "other"/);
 });

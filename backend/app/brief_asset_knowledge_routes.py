@@ -34,6 +34,7 @@ class LinkVerify(BaseModel):
     adoption_reason: str
     reviewer: str = Field(min_length=1)
     confirmations: dict[str, bool]
+    other_reason: str = ""
 
 
 class HistoricalLinkItem(BaseModel):
@@ -41,6 +42,7 @@ class HistoricalLinkItem(BaseModel):
     page_role: str = Field(min_length=1)
     sequence_index: int = Field(ge=1)
     adoption_reason: str = ""
+    other_reason: str = ""
 
 
 class HistoricalLinkSubmit(BaseModel):
@@ -55,6 +57,19 @@ class HistoricalLinkReplace(BaseModel):
     reviewer: str = Field(min_length=1)
     replacement_reason: str = Field(min_length=1)
     confirmation: bool
+
+
+class FinalOutputPageRoleItem(BaseModel):
+    relation_id: int = Field(ge=1)
+    page_role: str = Field(min_length=1)
+    other_reason: str = ""
+
+
+class FinalOutputPageRoleReviewSubmit(BaseModel):
+    items: list[FinalOutputPageRoleItem] = Field(min_length=1)
+    reviewer: str = Field(min_length=1)
+    confirmation: bool
+    notes: str = ""
 
 
 async def _file_payload(file: UploadFile, mapping_json: str) -> tuple[bytes, dict[str, str]]:
@@ -189,6 +204,35 @@ def replace_historical_links(
         return service.replace_historical_final_outputs(
             db, requirement_id, [item.model_dump() for item in payload.items],
             payload.reviewer, payload.replacement_reason, payload.confirmation,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/historical-linking/requirements/{requirement_id}/page-role-review")
+def get_final_output_page_role_review(
+    requirement_id: int, db: Session = Depends(get_db),
+):
+    try:
+        return service.final_output_page_role_review(db, requirement_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/historical-linking/requirements/{requirement_id}/page-role-review")
+def submit_final_output_page_role_review(
+    requirement_id: int,
+    payload: FinalOutputPageRoleReviewSubmit,
+    db: Session = Depends(get_db),
+):
+    try:
+        return service.confirm_final_output_page_roles(
+            db,
+            requirement_id,
+            [item.model_dump() for item in payload.items],
+            payload.reviewer,
+            payload.confirmation,
+            payload.notes,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

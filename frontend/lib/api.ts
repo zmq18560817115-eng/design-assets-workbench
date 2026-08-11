@@ -420,6 +420,26 @@ export interface HistoricalCandidatesResponse {
   final_output_state: HistoricalFinalOutputState;
 }
 
+export interface FinalOutputPageRoleReviewItem {
+  relation_id: number;
+  case_id: number;
+  filename: string;
+  image_url: string;
+  sequence_index: number;
+  current_page_role: string;
+  current_page_role_label: string;
+  suggested_page_role: string;
+  suggested_page_role_label: string;
+  suggestion_basis: string;
+}
+
+export interface FinalOutputPageRoleReview {
+  requirement: BusinessRequirement;
+  item_count: number;
+  needs_review: boolean;
+  items: FinalOutputPageRoleReviewItem[];
+}
+
 export interface ProjectKnowledge {
   project: { id: number; name: string; description: string };
   requirements: BusinessRequirement[];
@@ -911,6 +931,13 @@ export const api = {
     fetch(`/api/historical-linking/requirements/${requirementId}/replace`, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
     }).then((r) => j<{ created: number; updated: number; invalidated: number; events: number; idempotent: boolean; project_id: number | null; links: RequirementCaseLink[] }>(r)),
+  finalOutputPageRoleReview: (requirementId: number) =>
+    fetch(`/api/historical-linking/requirements/${requirementId}/page-role-review`, { cache: "no-store" })
+      .then((r) => j<FinalOutputPageRoleReview>(r)),
+  confirmFinalOutputPageRoles: (requirementId: number, payload: Record<string, unknown>) =>
+    fetch(`/api/historical-linking/requirements/${requirementId}/page-role-review`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+    }).then((r) => j<{ updated: number; events: number; idempotent: boolean; backup_path: string; links: RequirementCaseLink[] }>(r)),
   projectKnowledge: (projectId: number | string) =>
     fetch(`/api/projects/${projectId}/knowledge`, { cache: "no-store" })
       .then((r) => j<ProjectKnowledge>(r)),

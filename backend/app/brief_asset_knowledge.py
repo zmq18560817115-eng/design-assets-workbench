@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import re
+import sqlite3
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,19 @@ from .business_contract import PAGE_ROLES
 RELATION_TYPES = {"selected_reference", "final_output", "revision_before", "rejected"}
 VERIFICATION_STATUSES = {"pending", "verified", "rejected"}
 HISTORICAL_REQUIREMENT_IDS = tuple(range(1, 11))
+FINAL_OUTPUT_ROLE_REVIEW_REQUIREMENT_IDS = (2, 3, 9)
+PAGE_ROLE_LABELS = {
+    "cover_hook": "封面引导",
+    "problem_statement": "问题提出",
+    "product_display": "产品展示",
+    "function_explanation": "功能说明",
+    "parameter_comparison": "参数对比",
+    "usage_step": "使用步骤",
+    "service_assurance": "服务保障",
+    "conclusion": "总结",
+    "call_to_action": "行动引导",
+    "other": "其他",
+}
 IMPORT_FIELDS = [
     "requirement_key", "title", "project_name", "brief_source",
     "product_category", "product_name", "channel", "content_purpose",
@@ -408,6 +422,177 @@ def historical_final_output_state(db: Session, requirement_id: int) -> dict[str,
     }
 
 
+def _suggest_page_role(
+    db: Session,
+    requirement: models.BusinessRequirement,
+    case: models.Case,
+    sequence_index: int,
+    total: int,
+) -> tuple[str, str]:
+    context = db.query(models.CaseBusinessContext).filter_by(
+        case_id=case.id, confirmation_status="verified",
+    ).first()
+    for value, source in (
+        (getattr(context, "page_role", ""), "已确认业务上下文"),
+        (case.page_role, "现有案例字段"),
+        (requirement.page_role, "真实Brief已确认字段"),
+    ):
+        normalized = str(value or "").strip()
+        if normalized in PAGE_ROLE_LABELS and normalized != "other":
+            return normalized, source
+    if sequence_index == 1:
+        return "cover_hook", "图片顺序为第1张"
+    if total > 1 and sequence_index == total:
+        return "conclusion", "图片顺序为最后1张"
+    return "other", "现有结构化证据不足，需人工查看图片"
+
+
+def final_output_page_role_review(db: Session, requirement_id: int) -> dict[str, Any]:
+    if requirement_id not in FINAL_OUTPUT_ROLE_REVIEW_REQUIREMENT_IDS:
+        raise ValueError("页面角色审核仅开放需求2、3、9")
+    requirement = db.get(models.BusinessRequirement, requirement_id)
+    if not requirement:
+        raise ValueError("业务需求不存在")
+    links = db.query(models.BusinessRequirementCaseLink).filter_by(
+        requirement_id=requirement_id,
+        relation_type="final_output",
+        verification_status="verified",
+        adoption_status="adopted",
+        is_current=True,
+    ).order_by(
+        models.BusinessRequirementCaseLink.sequence_index,
+        models.BusinessRequirementCaseLink.id,
+    ).all()
+    items = []
+    for link in links:
+        case = db.get(models.Case, link.case_id)
+        if not case or not case.image:
+            raise ValueError(f"关系{link.id}无法追溯到Case和图片")
+        suggestion, basis = _suggest_page_role(
+            db, requirement, case, int(link.sequence_index or 0), len(links),
+        )
+        items.append({
+            "relation_id": link.id,
+            "case_id": case.id,
+            "filename": case.image.filename,
+            "image_url": case.image.url,
+            "sequence_index": link.sequence_index,
+            "current_page_role": link.page_role or "",
+            "current_page_role_label": PAGE_ROLE_LABELS.get(link.page_role or "", link.page_role or "待确认"),
+            "suggested_page_role": suggestion,
+            "suggested_page_role_label": PAGE_ROLE_LABELS[suggestion],
+            "suggestion_basis": basis,
+        })
+    return {
+        "requirement": crud.serialize_business_requirement(requirement),
+        "item_count": len(items),
+        "needs_review": any(item["current_page_role"] == "other" for item in items),
+        "items": items,
+    }
+
+
+def _backup_sqlite_before_role_review(db: Session) -> str:
+    database = db.get_bind().url.database
+    if not database or database == ":memory:":
+        return ""
+    source = Path(database).resolve()
+    if not source.is_file():
+        return ""
+    backup_dir = source.parent / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    stamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    destination = backup_dir / f"{source.stem}-before-page-role-review-{stamp}{source.suffix}"
+    with sqlite3.connect(source) as source_db, sqlite3.connect(destination) as backup_db:
+        source_db.backup(backup_db)
+        if backup_db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise ValueError("页面角色保存前数据库备份完整性检查失败")
+    return str(destination)
+
+
+def confirm_final_output_page_roles(
+    db: Session,
+    requirement_id: int,
+    items: list[dict[str, Any]],
+    reviewer: str,
+    confirmation: bool,
+    notes: str = "",
+) -> dict[str, Any]:
+    if requirement_id not in FINAL_OUTPUT_ROLE_REVIEW_REQUIREMENT_IDS:
+        raise ValueError("页面角色审核仅开放需求2、3、9")
+    reviewer = reviewer.strip()
+    if not reviewer:
+        raise ValueError("审核人不能为空")
+    if not confirmation:
+        raise ValueError("必须勾选已核对图片内容与真实Brief")
+    active = db.query(models.BusinessRequirementCaseLink).filter_by(
+        requirement_id=requirement_id,
+        relation_type="final_output",
+        verification_status="verified",
+        adoption_status="adopted",
+        is_current=True,
+    ).order_by(models.BusinessRequirementCaseLink.sequence_index).all()
+    active_by_id = {row.id: row for row in active}
+    submitted_ids = [int(item.get("relation_id") or 0) for item in items]
+    if len(submitted_ids) != len(set(submitted_ids)) or set(submitted_ids) != set(active_by_id):
+        raise ValueError("必须且只能提交该需求全部当前有效最终图片")
+    roles: list[str] = []
+    for item in items:
+        role = str(item.get("page_role") or "").strip()
+        if role not in PAGE_ROLE_LABELS:
+            raise ValueError(f"关系{item.get('relation_id')}缺少合法页面角色")
+        if role == "other" and not str(item.get("other_reason") or "").strip():
+            raise ValueError("选择其他时必须填写说明")
+        roles.append(role)
+    if len(items) > 1 and all(role == "other" for role in roles):
+        raise ValueError("多图项目不能全部选择其他")
+    unchanged = all(
+        active_by_id[int(item["relation_id"])].page_role == str(item["page_role"]).strip()
+        and active_by_id[int(item["relation_id"])].reviewer == reviewer
+        for item in items
+    )
+    if unchanged:
+        return {
+            "updated": 0, "events": 0, "idempotent": True,
+            "backup_path": "", "links": [serialize_link(row) for row in active],
+        }
+    backup_path = _backup_sqlite_before_role_review(db)
+    now = dt.datetime.utcnow()
+    updated = events = 0
+    try:
+        for item in items:
+            row = active_by_id[int(item["relation_id"])]
+            new_role = str(item["page_role"]).strip()
+            if row.page_role == new_role and row.reviewer == reviewer:
+                continue
+            previous_role = row.page_role or ""
+            row.page_role = new_role
+            row.reviewer = reviewer
+            row.updated_at = now
+            _event(
+                db, requirement_id, "final_output_page_role_confirmed", reviewer,
+                ["page_role"],
+                json.dumps({
+                    "relation_id": row.id,
+                    "previous_page_role": previous_role,
+                    "new_page_role": new_role,
+                    "other_reason": str(item.get("other_reason") or "").strip(),
+                    "reviewed_at": now.isoformat(),
+                    "notes": notes.strip(),
+                }, ensure_ascii=False),
+            )
+            updated += 1
+            events += 1
+        db.commit()
+        return {
+            "updated": updated, "events": events, "idempotent": False,
+            "backup_path": backup_path,
+            "links": [serialize_link(row) for row in active],
+        }
+    except Exception:
+        db.rollback()
+        raise
+
+
 def _validate_final_output_items(
     db: Session, requirement: models.BusinessRequirement,
     items: list[dict[str, Any]], *, exact_count: int | None = None,
@@ -423,6 +608,7 @@ def _validate_final_output_items(
     if sorted(sequences) != list(range(1, len(items) + 1)):
         raise ValueError("图片顺序必须连续且唯一")
     validated = []
+    selected_roles: list[str] = []
     for item, case_id in zip(items, case_ids):
         case = db.get(models.Case, case_id)
         if not case or not case.image or case.image.source_type != "company_published":
@@ -432,7 +618,12 @@ def _validate_final_output_items(
         page_role = str(item.get("page_role") or "").strip()
         if page_role not in PAGE_ROLES:
             raise ValueError(f"Case {case_id}缺少合法页面角色")
+        if page_role == "other" and not str(item.get("other_reason") or "").strip():
+            raise ValueError(f"Case {case_id}选择其他时必须填写说明")
+        selected_roles.append(page_role)
         validated.append((item, case))
+    if len(selected_roles) > 1 and all(role == "other" for role in selected_roles):
+        raise ValueError("多图项目不能全部选择其他")
     return validated
 
 
@@ -702,8 +893,23 @@ def verify_link(db: Session, link: models.BusinessRequirementCaseLink, values: d
     adoption_reason = str(values.get("adoption_reason") or link.adoption_reason or "").strip()
     if not page_role or sequence_index is None or not adoption_status or not adoption_reason:
         raise ValueError("关系字段仍不完整")
+    if page_role not in PAGE_ROLES:
+        raise ValueError("页面角色不合法")
+    if page_role == "other" and not str(values.get("other_reason") or "").strip():
+        raise ValueError("选择其他时必须填写说明")
     if link.relation_type == "final_output" and case.image.source_type != "company_published":
         raise ValueError("最终发布图片必须为company_published")
+    if link.relation_type == "final_output" and page_role == "other":
+        other_current = db.query(models.BusinessRequirementCaseLink).filter(
+            models.BusinessRequirementCaseLink.requirement_id == link.requirement_id,
+            models.BusinessRequirementCaseLink.relation_type == "final_output",
+            models.BusinessRequirementCaseLink.id != link.id,
+            models.BusinessRequirementCaseLink.is_current.is_(True),
+            models.BusinessRequirementCaseLink.verification_status == "verified",
+            models.BusinessRequirementCaseLink.adoption_status == "adopted",
+        ).all()
+        if other_current and all(row.page_role == "other" for row in other_current):
+            raise ValueError("多图项目不能全部选择其他")
     if (
         link.verification_status == "verified"
         and link.reviewer == reviewer
@@ -775,7 +981,8 @@ def knowledge_markdown(data: dict[str, Any]) -> str:
     lines.append("## 最终发布图片")
     for row in data["published_cases"]:
         case, link = row["case"], row["link"]
-        lines += [f"### {link['sequence_index']}. {case['name']}", f"![{case['name']}]({case['image']['url']})" if case.get("image") else "图片：待补充", f"- Case ID：{case['id']}", f"- 页面角色：{link['page_role'] or '待补充'}", f"- 采用原因：{link['adoption_reason'] or '待补充'}", f"- 审核人：{link['reviewer'] or '待补充'}", f"- 蓝图：{json.dumps(row['blueprint'], ensure_ascii=False) if row['blueprint'] else '待补充'}", f"- 业务上下文：{json.dumps(row['context'], ensure_ascii=False) if row['context'] else '待补充'}", f"- 可保留方法：{'、'.join(row['keep_methods']) if row['keep_methods'] else '待补充'}", f"- 应避免问题：{'、'.join(row['avoid_issues']) if row['avoid_issues'] else '待补充'}", ""]
+        role_label = PAGE_ROLE_LABELS.get(link["page_role"] or "", link["page_role"] or "待补充")
+        lines += [f"### {link['sequence_index']}. {case['name']}", f"![{case['name']}]({case['image']['url']})" if case.get("image") else "图片：待补充", f"- Case ID：{case['id']}", f"- 页面角色：{role_label}", f"- 采用原因：{link['adoption_reason'] or '待补充'}", f"- 审核人：{link['reviewer'] or '待补充'}", f"- 蓝图：{json.dumps(row['blueprint'], ensure_ascii=False) if row['blueprint'] else '待补充'}", f"- 业务上下文：{json.dumps(row['context'], ensure_ascii=False) if row['context'] else '待补充'}", f"- 可保留方法：{'、'.join(row['keep_methods']) if row['keep_methods'] else '待补充'}", f"- 应避免问题：{'、'.join(row['avoid_issues']) if row['avoid_issues'] else '待补充'}", ""]
     lines.append("## 参考与修改关系")
     other_relations = [row for row in data.get("case_relations", []) if row["link"]["relation_type"] != "final_output"]
     if not other_relations:
