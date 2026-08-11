@@ -683,7 +683,15 @@ export interface LayoutDirectionFeedback {
 }
 
 async function j<T>(res: Response): Promise<T> {
-  if (!res.ok) throw new Error(`请求失败 ${res.status}`);
+  if (!res.ok) {
+    const body = await res.json().catch(() => null) as
+      | { detail?: string | Array<{ msg?: string }> }
+      | null;
+    const detail = Array.isArray(body?.detail)
+      ? body.detail.map((item) => item.msg).filter(Boolean).join("；")
+      : body?.detail;
+    throw new Error(detail || `请求失败（${res.status}）`);
+  }
   return res.json();
 }
 
