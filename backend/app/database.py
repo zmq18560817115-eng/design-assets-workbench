@@ -311,6 +311,31 @@ def _auto_migrate():
         if "confirmed_at" not in requirement_cols:
             with engine.begin() as conn:
                 conn.execute(text("ALTER TABLE business_requirements ADD COLUMN confirmed_at DATETIME"))
+    if "business_requirement_case_links" in tables:
+        link_cols = {
+            c["name"] for c in inspector.get_columns("business_requirement_case_links")
+        }
+        if "is_current" not in link_cols:
+            with engine.begin() as conn:
+                conn.execute(text(
+                    "ALTER TABLE business_requirement_case_links "
+                    "ADD COLUMN is_current INTEGER NOT NULL DEFAULT 1"
+                ))
+                conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_business_requirement_case_links_is_current "
+                    "ON business_requirement_case_links (is_current)"
+                ))
+        if "invalidated_at" not in link_cols:
+            with engine.begin() as conn:
+                conn.execute(text(
+                    "ALTER TABLE business_requirement_case_links ADD COLUMN invalidated_at DATETIME"
+                ))
+        if "invalidation_reason" not in link_cols:
+            with engine.begin() as conn:
+                conn.execute(text(
+                    "ALTER TABLE business_requirement_case_links "
+                    "ADD COLUMN invalidation_reason TEXT DEFAULT ''"
+                ))
     if "layout_patterns" in tables:
         pattern_cols = {
             c["name"] for c in inspector.get_columns("layout_patterns")

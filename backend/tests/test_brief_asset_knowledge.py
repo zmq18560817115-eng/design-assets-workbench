@@ -1,15 +1,19 @@
 from __future__ import annotations
 
+import datetime as dt
 import json
 import tempfile
 import unittest
 from pathlib import Path
 
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from app import brief_asset_knowledge as service, models
-from app.database import Base
+from app.brief_asset_knowledge_routes import router
+from app.database import Base, get_db
 
 
 class BriefAssetKnowledgeTest(unittest.TestCase):
@@ -165,7 +169,7 @@ class BriefAssetKnowledgeTest(unittest.TestCase):
         self.requirement.product_category = "lanolin"
         self.company_case.product_category = "lanolin"
         self.db.commit()
-        values = [{"case_id": self.company_case.id, "page_role": "comparison", "sequence_index": 1, "adoption_reason": ""}]
+        values = [{"case_id": self.company_case.id, "page_role": "parameter_comparison", "sequence_index": 1, "adoption_reason": ""}]
         with self.assertRaises(ValueError):
             service.link_historical_final_outputs(self.db, self.requirement.id, values, "reviewer", False)
         self.assertEqual(self.db.query(models.BusinessRequirementCaseLink).count(), 0)
@@ -185,7 +189,7 @@ class BriefAssetKnowledgeTest(unittest.TestCase):
         self.requirement.product_category = "lanolin"
         self.company_case.product_category = "pump"
         self.db.commit()
-        values = [{"case_id": self.company_case.id, "page_role": "comparison", "sequence_index": 1}]
+        values = [{"case_id": self.company_case.id, "page_role": "parameter_comparison", "sequence_index": 1}]
         with self.assertRaises(ValueError):
             service.link_historical_final_outputs(self.db, self.requirement.id, values, "reviewer", True)
         self.assertEqual(self.db.query(models.BusinessRequirementCaseLink).count(), 0)
@@ -199,6 +203,139 @@ class BriefAssetKnowledgeTest(unittest.TestCase):
         self.db.add(link)
         self.db.commit()
         self.assertEqual(service.project_knowledge(self.db, self.project.id)["published_cases"], [])
+
+    def _company_cases(self, count: int, prefix: str) -> list[models.Case]:
+        rows = []
+        for index in range(count):
+            image = models.Image(
+                url=f"/uploads/{prefix}-{index}.png",
+                filename=f"{prefix}-{index}.png",
+                source_type="company_published",
+                original_sha256=f"{index + 10:064x}",
+            )
+            self.db.add(image)
+            self.db.flush()
+            case = models.Case(
+                image_id=image.id, project_id=self.project.id,
+                name=f"{prefix}-{index}", product_category="lanolin",
+            )
+            self.db.add(case)
+            self.db.flush()
+            rows.append(case)
+        return rows
+
+    def test_conflict_batches_replace_atomically_and_idempotently(self):
+        self.requirement.status = "confirmed"
+        self.requirement.product_category = "lanolin"
+        self.company_case.product_category = "lanolin"
+        first = self._company_cases(9, "batch-a")
+        second = self._company_cases(9, "batch-b")
+        third = self._company_cases(7, "batch-c")
+        created_a = dt.datetime(2026, 1, 1, 10, 0)
+        created_b = dt.datetime(2026, 1, 1, 11, 0)
+        created_c = dt.datetime(2026, 1, 1, 12, 0)
+        for batch, created in ((first, created_a), (second, created_b), (third, created_c)):
+            for index, case in enumerate(batch, 1):
+                self.db.add(models.BusinessRequirementCaseLink(
+                    requirement_id=self.requirement.id, case_id=case.id,
+                    relation_type="final_output", page_role="other",
+                    sequence_index=index, adoption_status="adopted",
+                    reviewer="张茗淇", verification_status="verified",
+                    verified_at=created, created_at=created, is_current=True,
+                ))
+        self.db.commit()
+        state = service.historical_final_output_state(self.db, self.requirement.id)
+        self.assertTrue(state["has_conflict"])
+        self.assertEqual([row["item_count"] for row in state["batches"]], [9, 9, 7])
+        self.assertEqual(state["target_count"], 9)
+
+        values = [
+            {"case_id": case.id, "page_role": "other", "sequence_index": index, "adoption_reason": ""}
+            for index, case in enumerate(first, 1)
+        ]
+        for invalid in (
+            values[:8],
+            [{**row, "sequence_index": 1} for row in values],
+            [{**row, "page_role": ""} for row in values],
+        ):
+            with self.assertRaises(ValueError):
+                service.replace_historical_final_outputs(
+                    self.db, self.requirement.id, invalid, "张茗淇", "修复重复批次", True,
+                )
+        with self.assertRaises(ValueError):
+            service.replace_historical_final_outputs(
+                self.db, self.requirement.id, values, "", "修复重复批次", True,
+            )
+        with self.assertRaises(ValueError):
+            service.replace_historical_final_outputs(
+                self.db, self.requirement.id, values, "张茗淇", "修复重复批次", False,
+            )
+
+        result = service.replace_historical_final_outputs(
+            self.db, self.requirement.id, values, "张茗淇", "修复重复批次", True,
+        )
+        self.assertEqual(result["invalidated"], 16)
+        self.assertEqual(len(result["links"]), 9)
+        self.assertEqual(self.db.query(models.BusinessRequirementCaseLink).count(), 25)
+        self.assertEqual(len(service.project_knowledge(self.db, self.project.id)["published_cases"]), 9)
+        event_count = self.db.query(models.BusinessRequirementReviewEvent).filter_by(
+            action="final_output_selection_replaced",
+        ).count()
+        repeated = service.replace_historical_final_outputs(
+            self.db, self.requirement.id, values, "张茗淇", "修复重复批次", True,
+        )
+        self.assertTrue(repeated["idempotent"])
+        self.assertEqual(self.db.query(models.BusinessRequirementReviewEvent).filter_by(
+            action="final_output_selection_replaced",
+        ).count(), event_count)
+
+    def test_existing_final_outputs_cannot_be_silently_appended(self):
+        self.requirement.status = "confirmed"
+        self.requirement.product_category = "lanolin"
+        self.company_case.product_category = "lanolin"
+        values = [{
+            "case_id": self.company_case.id, "page_role": "other",
+            "sequence_index": 1, "adoption_reason": "",
+        }]
+        service.link_historical_final_outputs(
+            self.db, self.requirement.id, values, "张茗淇", True,
+        )
+        other = self._company_cases(1, "replacement")[0]
+        with self.assertRaisesRegex(ValueError, "替换现有结果"):
+            service.link_historical_final_outputs(
+                self.db, self.requirement.id,
+                [{"case_id": other.id, "page_role": "other", "sequence_index": 1}],
+                "张茗淇", True,
+            )
+        self.assertEqual(self.db.query(models.BusinessRequirementCaseLink).count(), 1)
+
+    def test_conflict_preview_route_returns_http_200(self):
+        self.requirement.status = "confirmed"
+        self.requirement.product_category = "lanolin"
+        self.company_case.product_category = "lanolin"
+        rows = self._company_cases(2, "http-batch")
+        created = dt.datetime(2026, 1, 1, 10, 0)
+        for index, case in enumerate(rows, 1):
+            self.db.add(models.BusinessRequirementCaseLink(
+                requirement_id=self.requirement.id, case_id=case.id,
+                relation_type="final_output", page_role="other",
+                sequence_index=1, adoption_status="adopted",
+                reviewer="张茗淇", verification_status="verified",
+                verified_at=created, created_at=created, is_current=True,
+            ))
+        self.db.commit()
+        app = FastAPI()
+        app.include_router(router)
+
+        def override_db():
+            yield self.db
+
+        app.dependency_overrides[get_db] = override_db
+        response = TestClient(app).get(
+            f"/api/historical-linking/requirements/{self.requirement.id}/candidates"
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["final_output_state"]["has_conflict"])
 
 
 if __name__ == "__main__":

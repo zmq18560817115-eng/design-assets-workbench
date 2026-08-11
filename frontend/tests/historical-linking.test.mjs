@@ -30,3 +30,20 @@ test("more than ten selections require a second confirmation", () => {
   assert.match(page, /overTenConfirmed/);
   assert.match(page, /最多.*20|length < 20/);
 });
+
+test("conflicting published batches require an explicit replacement preview", () => {
+  assert.match(page, /发布图片冲突待处理/);
+  assert.match(page, /保留\{batch\.batch_id\}批/);
+  assert.match(page, /自定义选择/);
+  assert.match(page, /确认替换最终发布图片/);
+  assert.match(page, /替换原因/);
+  assert.match(page, /已确认这是该Brief真实最终发布图片/);
+});
+
+test("custom conflict selection enforces count, unique order, and business page roles", () => {
+  assert.match(page, /selections\.length !== targetCount/);
+  assert.match(page, /new Set\(selections\.map/);
+  for (const label of ["封面引导", "选购说明", "产品展示", "功能说明", "参数对比", "使用说明", "服务保障", "总结", "其他"]) {
+    assert.match(page, new RegExp(label));
+  }
+});

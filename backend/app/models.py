@@ -1062,6 +1062,9 @@ class BusinessRequirementCaseLink(Base):
     source_ref = Column(Text, default="")
     verification_status = Column(String, default="pending", nullable=False, index=True)
     verified_at = Column(DateTime, nullable=True, index=True)
+    is_current = Column(Boolean, default=True, nullable=False, index=True)
+    invalidated_at = Column(DateTime, nullable=True, index=True)
+    invalidation_reason = Column(Text, default="")
     created_at = Column(DateTime, default=dt.datetime.utcnow, nullable=False, index=True)
     updated_at = Column(
         DateTime, default=dt.datetime.utcnow, onupdate=dt.datetime.utcnow,

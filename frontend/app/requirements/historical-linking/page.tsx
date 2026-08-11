@@ -7,7 +7,24 @@ import {
   BusinessRequirement,
   HistoricalCaseCandidate,
   HistoricalCandidatesResponse,
+  HistoricalFinalOutputItem,
 } from "@/lib/api";
+
+const PAGE_ROLES = [
+  ["封面引导", "cover_hook"],
+  ["选购说明", "problem_statement"],
+  ["产品展示", "product_display"],
+  ["功能说明", "function_explanation"],
+  ["参数对比", "parameter_comparison"],
+  ["使用说明", "usage_step"],
+  ["服务保障", "service_assurance"],
+  ["总结", "conclusion"],
+  ["其他", "other"],
+] as const;
+
+function normalizedPageRole(value: string) {
+  return PAGE_ROLES.find((role) => role[1] === value || role[0] === value)?.[1] || "";
+}
 
 type Selection = {
   candidate: HistoricalCaseCandidate;
@@ -30,6 +47,9 @@ export default function HistoricalLinkingPage() {
   const [error, setError] = useState("");
   const [projectId, setProjectId] = useState<number | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [replacementReason, setReplacementReason] = useState("");
+  const [replaceConfirmed, setReplaceConfirmed] = useState(false);
+  const [customMode, setCustomMode] = useState(false);
 
   useEffect(() => {
     api.historicalLinkingRequirements().then((rows) => {
@@ -47,6 +67,9 @@ export default function HistoricalLinkingPage() {
     setOverTenConfirmed(false);
     setMessage("");
     setProjectId(null);
+    setReplacementReason("");
+    setReplaceConfirmed(false);
+    setCustomMode(false);
     api.historicalLinkingCandidates(activeId).then(setData).catch((cause) => setError(cause.message));
   }, [activeId]);
 
@@ -59,6 +82,38 @@ export default function HistoricalLinkingPage() {
     );
   }, [data, search]);
   const selections = Object.values(selected).sort((a, b) => a.sequence_index - b.sequence_index);
+  const outputState = data?.final_output_state;
+  const replacing = Boolean(outputState?.current_count);
+  const targetCount = outputState?.target_count ?? null;
+
+  function fromOutput(item: HistoricalFinalOutputItem): HistoricalCaseCandidate {
+    return {
+      sha256: item.sha256,
+      canonical_case_id: item.case_id,
+      canonical_reason: "历史人工确认关系",
+      duplicate_case_ids: [item.case_id],
+      duplicate_count: 1,
+      name: item.name,
+      filename: item.filename,
+      image_url: item.image_url,
+      product_category: data?.requirement.product_category || "",
+      page_role: normalizedPageRole(item.link.page_role),
+    };
+  }
+
+  function selectBatch(batchId: string) {
+    const batch = outputState?.batches.find((item) => item.batch_id === batchId);
+    if (!batch || (targetCount && batch.items.length !== targetCount)) return;
+    setSelected(Object.fromEntries(batch.items.map((item, index) => [item.case_id, {
+      candidate: fromOutput(item),
+      page_role: normalizedPageRole(item.link.page_role),
+      sequence_index: index + 1,
+      adoption_reason: item.link.adoption_reason || "",
+    }])));
+    setCustomMode(false);
+    setConfirmed(false);
+    setReplaceConfirmed(false);
+  }
 
   function toggle(candidate: HistoricalCaseCandidate) {
     setSelected((current) => {
@@ -67,7 +122,7 @@ export default function HistoricalLinkingPage() {
       else if (Object.keys(next).length < 20) {
         next[candidate.canonical_case_id] = {
           candidate,
-          page_role: candidate.page_role || data?.requirement.page_role || "",
+          page_role: normalizedPageRole(candidate.page_role) || normalizedPageRole(data?.requirement.page_role || ""),
           sequence_index: Object.keys(next).length + 1,
           adoption_reason: "",
         };
@@ -88,18 +143,22 @@ export default function HistoricalLinkingPage() {
     setMessage("");
     setSubmitting(true);
     try {
-      const result = await api.submitHistoricalLinks(activeId, {
-        reviewer,
-        confirmation: confirmed,
-        over_ten_confirmed: overTenConfirmed,
-        items: selections.map((item) => ({
+      const items = selections.map((item) => ({
           case_id: item.candidate.canonical_case_id,
           page_role: item.page_role,
           sequence_index: item.sequence_index,
           adoption_reason: item.adoption_reason,
-        })),
-      });
-      setMessage(result.idempotent ? "这些关系已经保存，本次没有重复写入。" : `已确认 ${result.created + result.updated} 张最终发布图片。`);
+      }));
+      const result = replacing
+        ? await api.replaceHistoricalLinks(activeId, {
+            reviewer, confirmation: replaceConfirmed,
+            replacement_reason: replacementReason, items,
+          })
+        : await api.submitHistoricalLinks(activeId, {
+            reviewer, confirmation: confirmed,
+            over_ten_confirmed: overTenConfirmed, items,
+          });
+      setMessage(result.idempotent ? "这些关系已经保存，本次没有重复写入。" : replacing ? "最终发布图片已安全替换，旧关系已保留在历史记录中。" : `已确认 ${result.created + result.updated} 张最终发布图片。`);
       setProjectId(result.project_id);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "提交失败");
@@ -135,8 +194,19 @@ export default function HistoricalLinkingPage() {
           <details className="mt-5 rounded-2xl bg-canvas p-4"><summary className="cursor-pointer font-semibold">查看原始Brief正文</summary><p className="mt-3 whitespace-pre-wrap leading-7">{data.requirement.raw_requirement || "暂无正文"}</p></details>
         </section>}
 
+        {data && outputState?.has_conflict && <section className="rounded-3xl border-2 border-red-500 bg-red-50 p-7 shadow-sm">
+          <p className="text-sm font-bold text-red-700">发布图片冲突待处理</p>
+          <h2 className="mt-1 text-2xl font-bold">发现多个已确认图片批次</h2>
+          <p className="mt-2 text-gray-700">请保留一个完整批次，或从全部图片中自定义选择恰好 {targetCount} 张。点击最终确认前不会修改数据库。</p>
+          <div className="mt-5 space-y-5">{outputState.batches.map((batch) => <div key={batch.batch_id} className="rounded-2xl border border-red-200 bg-white p-4">
+            <div className="flex flex-wrap items-center justify-between gap-3"><div><b>{batch.batch_id}批 · {batch.item_count}张</b><p className="text-sm text-gray-500">创建时间：{batch.created_at}</p></div>{batch.item_count === targetCount && <button type="button" onClick={() => selectBatch(batch.batch_id)} className="rounded-xl border border-accent px-4 py-2 font-semibold text-accent">保留{batch.batch_id}批</button>}</div>
+            <div className="mt-4 grid gap-3 sm:grid-cols-3 xl:grid-cols-5">{batch.items.map((item) => <button key={item.link.id} type="button" onClick={() => setZoom(fromOutput(item))} className="overflow-hidden rounded-xl border border-line bg-white text-left">{/* eslint-disable-next-line @next/next/no-img-element */}<img src={item.image_url} alt={item.name} className="h-36 w-full bg-gray-100 object-contain"/><div className="space-y-1 p-3 text-xs"><b>Case {item.case_id}</b><p className="break-all">{item.filename}</p><p>顺序：{item.link.sequence_index ?? "未填"}</p><p>页面角色：{PAGE_ROLES.find((role) => role[1] === item.link.page_role)?.[0] || item.link.page_role || "未填"}</p></div></button>)}</div>
+          </div>)}</div>
+          <button type="button" onClick={() => { setSelected({}); setCustomMode(true); setConfirmed(false); setReplaceConfirmed(false); }} className="mt-5 rounded-xl bg-ink px-5 py-3 font-semibold text-white">自定义选择</button>
+        </section>}
+
         <section className="rounded-3xl bg-white p-7 shadow-sm">
-          <div className="flex flex-wrap items-end justify-between gap-4"><div><h2 className="text-2xl font-bold">选择最终发布图片</h2><p className="mt-1 text-gray-600">只显示同品类 company_published 案例；完全相同SHA只显示一次。</p></div><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索 Case ID 或文件名" className="w-full rounded-xl border border-line px-4 py-3 sm:w-80" /></div>
+          <div className="flex flex-wrap items-end justify-between gap-4"><div><h2 className="text-2xl font-bold">选择最终发布图片</h2><p className="mt-1 text-gray-600">只显示同品类 company_published 案例；完全相同SHA只显示一次。</p>{replacing && <p className="mt-2 font-semibold text-amber-700">该需求已有最终发布图片，本次操作将替换现有结果。</p>}{customMode && targetCount && <p className="mt-2 font-semibold text-accent">自定义选择：必须恰好选择 {targetCount} 张。</p>}</div><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索 Case ID 或文件名" className="w-full rounded-xl border border-line px-4 py-3 sm:w-80" /></div>
           {!data && <p className="py-16 text-center">正在读取公司案例…</p>}
           {data && visible.length === 0 && <div className="py-16 text-center"><h3 className="text-xl font-bold">素材库中没有这张图片</h3><p className="mt-2 text-gray-600">可以先导入公司成品，完成后返回这里重新选择。</p><Link href="/assets" className="mt-5 inline-flex rounded-xl bg-ink px-5 py-3 text-white">前往素材中心导入公司成品</Link></div>}
           <div className="mt-6 grid gap-5 sm:grid-cols-2 xl:grid-cols-3">{visible.map((item) => {
@@ -151,10 +221,10 @@ export default function HistoricalLinkingPage() {
         {selections.length > 0 && <section className="rounded-3xl bg-white p-7 shadow-sm">
           <h2 className="text-2xl font-bold">提交前确认</h2><p className="mt-2">需求：<b>{data?.requirement.title}</b> · 已选 <b>{selections.length}</b> 张</p>
           {selections.length > 10 && <div className="mt-4 rounded-2xl border-2 border-amber-400 bg-amber-50 p-4"><b>已选择超过10张图片，请再次核对是否全部属于这个Brief。</b><label className="mt-3 flex gap-3"><input type="checkbox" checked={overTenConfirmed} onChange={(event) => setOverTenConfirmed(event.target.checked)}/>我已再次核对这 {selections.length} 张图片</label></div>}
-          <div className="mt-5 space-y-4">{selections.map((item) => <div key={item.candidate.canonical_case_id} className="grid gap-4 rounded-2xl border border-line p-4 md:grid-cols-[120px_1fr_140px_1fr]">{/* eslint-disable-next-line @next/next/no-img-element */}<img src={item.candidate.image_url} alt={item.candidate.name} className="h-28 w-full rounded-xl bg-gray-100 object-contain"/><div><b>{item.candidate.name}</b><p className="mt-1 text-sm">Case {item.candidate.canonical_case_id}</p>{item.candidate.duplicate_count > 1 && <p className="mt-1 text-xs text-amber-700">已从重复Case {item.candidate.duplicate_case_ids.join("、")} 中选择规范Case</p>}</div><div><label className="text-sm font-semibold">图片顺序</label><input type="number" min={1} value={item.sequence_index} onChange={(event) => update(item.candidate.canonical_case_id, { sequence_index: Number(event.target.value) })} className="mt-2 w-full rounded-xl border border-line px-3 py-2"/></div><div className="grid gap-3"><input value={item.page_role} onChange={(event) => update(item.candidate.canonical_case_id, { page_role: event.target.value })} placeholder="页面角色（必填）" className="rounded-xl border border-line px-3 py-2"/><input value={item.adoption_reason} onChange={(event) => update(item.candidate.canonical_case_id, { adoption_reason: event.target.value })} placeholder="采用原因（选填）" className="rounded-xl border border-line px-3 py-2"/></div></div>)}</div>
-          <div className="mt-6 rounded-2xl bg-canvas p-5"><label className="block font-semibold">审核人</label><input value={reviewer} onChange={(event) => setReviewer(event.target.value)} className="mt-2 w-full rounded-xl border border-line px-4 py-3 sm:w-80"/><label className="mt-5 flex items-start gap-3 text-lg"><input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} className="mt-1 h-5 w-5"/><span>我确认所选图片是该Brief对应的最终发布稿。</span></label></div>
+          <div className="mt-5 space-y-4">{selections.map((item) => <div key={item.candidate.canonical_case_id} className="grid gap-4 rounded-2xl border border-line p-4 md:grid-cols-[120px_1fr_140px_1fr]">{/* eslint-disable-next-line @next/next/no-img-element */}<img src={item.candidate.image_url} alt={item.candidate.name} className="h-28 w-full rounded-xl bg-gray-100 object-contain"/><div><b>{item.candidate.name}</b><p className="mt-1 text-sm">Case {item.candidate.canonical_case_id}</p>{item.candidate.duplicate_count > 1 && <p className="mt-1 text-xs text-amber-700">已从重复Case {item.candidate.duplicate_case_ids.join("、")} 中选择规范Case</p>}</div><div><label className="text-sm font-semibold">图片顺序</label><input type="number" min={1} value={item.sequence_index} onChange={(event) => update(item.candidate.canonical_case_id, { sequence_index: Number(event.target.value) })} className="mt-2 w-full rounded-xl border border-line px-3 py-2"/></div><div className="grid gap-3"><select value={item.page_role} onChange={(event) => update(item.candidate.canonical_case_id, { page_role: event.target.value })} className="rounded-xl border border-line px-3 py-2"><option value="">选择页面角色（必填）</option>{PAGE_ROLES.map(([label, value]) => <option key={value} value={value}>{label}</option>)}</select><input value={item.adoption_reason} onChange={(event) => update(item.candidate.canonical_case_id, { adoption_reason: event.target.value })} placeholder="采用原因（选填）" className="rounded-xl border border-line px-3 py-2"/></div></div>)}</div>
+          <div className="mt-6 rounded-2xl bg-canvas p-5"><label className="block font-semibold">审核人</label><input value={reviewer} onChange={(event) => setReviewer(event.target.value)} className="mt-2 w-full rounded-xl border border-line px-4 py-3 sm:w-80"/>{replacing && <label className="mt-4 block font-semibold">替换原因<input value={replacementReason} onChange={(event) => { setReplacementReason(event.target.value); setReplaceConfirmed(false); }} className="mt-2 block w-full rounded-xl border border-line px-4 py-3" placeholder="请说明为什么替换现有发布图片"/></label>}<label className="mt-5 flex items-start gap-3 text-lg"><input type="checkbox" checked={confirmed} onChange={(event) => setConfirmed(event.target.checked)} className="mt-1 h-5 w-5"/><span>我确认所选图片是该Brief对应的最终发布稿。</span></label>{replacing && <label className="mt-4 flex items-start gap-3 text-lg"><input type="checkbox" checked={replaceConfirmed} onChange={(event) => setReplaceConfirmed(event.target.checked)} className="mt-1 h-5 w-5"/><span>已确认这是该Brief真实最终发布图片，并同意替换当前结果。</span></label>}</div>
           {error && <p className="mt-4 text-red-600">{error}</p>}{message && <p className="mt-4 text-emerald-700">{message}</p>}
-          <div className="mt-5 flex flex-wrap gap-3"><button type="button" onClick={submit} disabled={submitting || !confirmed || !reviewer.trim() || selections.some((item) => !item.page_role.trim() || item.sequence_index < 1) || (selections.length > 10 && !overTenConfirmed)} className="rounded-xl bg-ink px-6 py-3 font-semibold text-white disabled:cursor-not-allowed disabled:opacity-40">{submitting ? "正在提交…" : "确认并保存最终发布图片"}</button>{projectId && <Link href={`/projects/${projectId}/knowledge`} className="rounded-xl border border-accent px-6 py-3 font-semibold text-accent">查看项目知识卡</Link>}</div>
+          <div className="mt-5 flex flex-wrap gap-3"><button type="button" onClick={submit} disabled={submitting || !confirmed || !reviewer.trim() || selections.some((item) => !item.page_role.trim() || item.sequence_index < 1) || new Set(selections.map((item) => item.sequence_index)).size !== selections.length || selections.map((item) => item.sequence_index).sort((a, b) => a - b).some((value, index) => value !== index + 1) || (targetCount !== null && outputState?.has_conflict && selections.length !== targetCount) || (replacing && (!replaceConfirmed || !replacementReason.trim())) || (selections.length > 10 && !overTenConfirmed)} className="rounded-xl bg-ink px-6 py-3 font-semibold text-white disabled:cursor-not-allowed disabled:opacity-40">{submitting ? "正在提交…" : replacing ? "确认替换最终发布图片" : "确认并保存最终发布图片"}</button>{projectId && <Link href={`/projects/${projectId}/knowledge`} className="rounded-xl border border-accent px-6 py-3 font-semibold text-accent">查看项目知识卡</Link>}</div>
         </section>}
       </main>
     </div>

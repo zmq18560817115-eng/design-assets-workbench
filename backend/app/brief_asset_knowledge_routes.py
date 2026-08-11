@@ -50,6 +50,13 @@ class HistoricalLinkSubmit(BaseModel):
     over_ten_confirmed: bool = False
 
 
+class HistoricalLinkReplace(BaseModel):
+    items: list[HistoricalLinkItem]
+    reviewer: str = Field(min_length=1)
+    replacement_reason: str = Field(min_length=1)
+    confirmation: bool
+
+
 async def _file_payload(file: UploadFile, mapping_json: str) -> tuple[bytes, dict[str, str]]:
     if not file.filename:
         raise HTTPException(status_code=422, detail="缺少文件名")
@@ -169,6 +176,19 @@ def submit_historical_links(
         return service.link_historical_final_outputs(
             db, requirement_id, [item.model_dump() for item in payload.items],
             payload.reviewer, payload.confirmation, payload.over_ten_confirmed,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.post("/historical-linking/requirements/{requirement_id}/replace")
+def replace_historical_links(
+    requirement_id: int, payload: HistoricalLinkReplace, db: Session = Depends(get_db),
+):
+    try:
+        return service.replace_historical_final_outputs(
+            db, requirement_id, [item.model_dump() for item in payload.items],
+            payload.reviewer, payload.replacement_reason, payload.confirmation,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc

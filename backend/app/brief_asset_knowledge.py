@@ -15,6 +15,7 @@ from xml.etree import ElementTree as ET
 from sqlalchemy.orm import Session
 
 from . import crud, models
+from .business_contract import PAGE_ROLES
 
 
 RELATION_TYPES = {"selected_reference", "final_output", "revision_before", "rejected"}
@@ -357,7 +358,82 @@ def historical_case_candidates(
         "candidate_count": len(cards),
         "unhashable_case_ids": unavailable,
         "candidates": cards,
+        "final_output_state": historical_final_output_state(db, requirement_id),
     }
+
+
+def historical_final_output_state(db: Session, requirement_id: int) -> dict[str, Any]:
+    links = db.query(models.BusinessRequirementCaseLink).filter_by(
+        requirement_id=requirement_id, relation_type="final_output",
+    ).order_by(
+        models.BusinessRequirementCaseLink.created_at,
+        models.BusinessRequirementCaseLink.id,
+    ).all()
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for link in links:
+        case = db.get(models.Case, link.case_id)
+        key = str(link.created_at or "unknown")
+        grouped.setdefault(key, []).append({
+            "link": serialize_link(link),
+            "case_id": case.id,
+            "name": case.name,
+            "filename": case.image.filename if case.image else "",
+            "image_url": case.image.url if case.image else "",
+            "sha256": _exact_case_sha(case),
+        })
+    batches = []
+    for index, (created_at, items) in enumerate(grouped.items()):
+        batches.append({
+            "batch_id": chr(ord("A") + index),
+            "created_at": created_at,
+            "item_count": len(items),
+            "items": items,
+        })
+    current = [
+        item for batch in batches for item in batch["items"]
+        if item["link"].get("is_current", True)
+        and item["link"]["verification_status"] == "verified"
+        and item["link"]["adoption_status"] == "adopted"
+    ]
+    sequences = [item["link"]["sequence_index"] for item in current]
+    has_conflict = len(current) > 0 and (
+            len(sequences) != len(set(sequences))
+            or sorted(sequences) != list(range(1, len(sequences) + 1))
+        )
+    return {
+        "has_conflict": has_conflict,
+        "current_count": len(current),
+        "target_count": max((batch["item_count"] for batch in batches), default=0) if has_conflict else None,
+        "batches": batches,
+    }
+
+
+def _validate_final_output_items(
+    db: Session, requirement: models.BusinessRequirement,
+    items: list[dict[str, Any]], *, exact_count: int | None = None,
+) -> list[tuple[dict[str, Any], models.Case]]:
+    if exact_count is not None and len(items) != exact_count:
+        raise ValueError(f"必须恰好选择{exact_count}张最终发布图片")
+    case_ids = [int(item.get("case_id") or 0) for item in items]
+    if len(case_ids) != len(set(case_ids)) or any(case_id <= 0 for case_id in case_ids):
+        raise ValueError("提交中存在重复或无效Case")
+    sequences = [item.get("sequence_index") for item in items]
+    if any(not isinstance(value, int) for value in sequences):
+        raise ValueError("每张图片必须填写合法顺序")
+    if sorted(sequences) != list(range(1, len(items) + 1)):
+        raise ValueError("图片顺序必须连续且唯一")
+    validated = []
+    for item, case_id in zip(items, case_ids):
+        case = db.get(models.Case, case_id)
+        if not case or not case.image or case.image.source_type != "company_published":
+            raise ValueError(f"Case {case_id}不是公司已发布素材")
+        if case.product_category != requirement.product_category:
+            raise ValueError(f"Case {case_id}与需求产品品类不一致")
+        page_role = str(item.get("page_role") or "").strip()
+        if page_role not in PAGE_ROLES:
+            raise ValueError(f"Case {case_id}缺少合法页面角色")
+        validated.append((item, case))
+    return validated
 
 
 def link_historical_final_outputs(
@@ -376,16 +452,33 @@ def link_historical_final_outputs(
         raise ValueError("每个需求请选择1至20张最终发布图片")
     if len(items) > 10 and not over_ten_confirmed:
         raise ValueError("选择超过10张图片，必须完成二次确认")
-    case_ids = [int(item.get("case_id") or 0) for item in items]
-    if len(case_ids) != len(set(case_ids)) or any(case_id <= 0 for case_id in case_ids):
-        raise ValueError("提交中存在重复或无效Case")
+    validated = _validate_final_output_items(db, requirement, items)
+    case_ids = [case.id for _, case in validated]
+    active = db.query(models.BusinessRequirementCaseLink).filter_by(
+        requirement_id=requirement_id, relation_type="final_output", is_current=True,
+        verification_status="verified", adoption_status="adopted",
+    ).all()
+    if active:
+        active_by_case = {row.case_id: row for row in active}
+        unchanged = len(active) == len(items) and all(
+            case_id in active_by_case
+            and active_by_case[case_id].page_role == str(item.get("page_role") or "").strip()
+            and active_by_case[case_id].sequence_index == item.get("sequence_index")
+            and active_by_case[case_id].adoption_reason == str(item.get("adoption_reason") or "").strip()
+            and active_by_case[case_id].reviewer == reviewer
+            for item, case_id in zip(items, case_ids)
+        )
+        if unchanged:
+            return {"created": 0, "updated": 0, "events": 0, "idempotent": True,
+                    "project_id": requirement.project_id,
+                    "links": [serialize_link(row) for row in active]}
+        raise ValueError("该需求已有最终发布图片，本次操作将替换现有结果，请进入替换预览并二次确认")
     now = dt.datetime.utcnow()
     created = updated = events = 0
     try:
         candidate_data = historical_case_candidates(db, requirement_id)
         candidate_by_id = {item["canonical_case_id"]: item for item in candidate_data["candidates"]}
-        for item, case_id in zip(items, case_ids):
-            case = db.get(models.Case, case_id)
+        for (item, case), case_id in zip(validated, case_ids):
             card = candidate_by_id.get(case_id)
             if not case or not card:
                 raise ValueError(f"Case {case_id}不是当前需求的规范候选Case")
@@ -426,6 +519,9 @@ def link_historical_final_outputs(
                 existing.source_ref = "manual_visual_brief_linking"
                 existing.verification_status = "verified"
                 existing.verified_at = now
+                existing.is_current = True
+                existing.invalidated_at = None
+                existing.invalidation_reason = ""
                 _event(db, requirement_id, "final_output_visual_link_updated", reviewer,
                        ["page_role", "sequence_index", "adoption_reason"], f"{canonical_note}；前一状态：{previous}")
                 updated += 1
@@ -438,6 +534,7 @@ def link_historical_final_outputs(
                     adoption_reason=adoption_reason, reviewer=reviewer,
                     source_ref="manual_visual_brief_linking",
                     verification_status="verified", verified_at=now,
+                    is_current=True,
                 ))
                 _event(db, requirement_id, "final_output_visual_link_verified", reviewer,
                        ["case_link", "verification_status"], canonical_note)
@@ -452,6 +549,111 @@ def link_historical_final_outputs(
                 requirement_id=requirement_id, relation_type="final_output",
             ).order_by(models.BusinessRequirementCaseLink.sequence_index, models.BusinessRequirementCaseLink.id).all()],
         }
+    except Exception:
+        db.rollback()
+        raise
+
+
+def replace_historical_final_outputs(
+    db: Session, requirement_id: int, items: list[dict[str, Any]], reviewer: str,
+    replacement_reason: str, confirmation: bool,
+) -> dict[str, Any]:
+    requirement = db.get(models.BusinessRequirement, requirement_id)
+    if not requirement or requirement.id not in HISTORICAL_REQUIREMENT_IDS or requirement.status != "confirmed":
+        raise ValueError("仅支持10条已确认历史真实需求")
+    reviewer = reviewer.strip()
+    replacement_reason = replacement_reason.strip()
+    if not confirmation:
+        raise ValueError("必须确认所选图片是该Brief真实最终发布图片")
+    if not reviewer:
+        raise ValueError("必须填写审核人")
+    if not replacement_reason:
+        raise ValueError("必须填写替换原因")
+    state = historical_final_output_state(db, requirement_id)
+    validated = _validate_final_output_items(
+        db, requirement, items,
+        exact_count=state["target_count"] if state["has_conflict"] else None,
+    )
+    desired_count = len(validated)
+    selected_ids = [case.id for _, case in validated]
+    all_links = db.query(models.BusinessRequirementCaseLink).filter_by(
+        requirement_id=requirement_id, relation_type="final_output",
+    ).order_by(models.BusinessRequirementCaseLink.id).all()
+    by_case = {row.case_id: row for row in all_links}
+    current = [row for row in all_links if row.is_current and row.verification_status == "verified" and row.adoption_status == "adopted"]
+    current_by_case = {row.case_id: row for row in current}
+    exact = len(current) == desired_count and set(current_by_case) == set(selected_ids) and all(
+        current_by_case[case.id].sequence_index == item["sequence_index"]
+        and current_by_case[case.id].page_role == str(item["page_role"]).strip()
+        and current_by_case[case.id].reviewer == reviewer
+        for item, case in validated
+    )
+    if exact:
+        return {"created": 0, "updated": 0, "invalidated": 0, "events": 0,
+                "idempotent": True, "project_id": requirement.project_id,
+                "links": [serialize_link(row) for row in current]}
+    now = dt.datetime.utcnow()
+    previous_snapshot = [serialize_link(row) for row in all_links]
+    created = updated = invalidated = 0
+    try:
+        for row in current:
+            if row.case_id not in selected_ids:
+                row.is_current = False
+                row.adoption_status = "not_adopted"
+                row.invalidated_at = now
+                row.invalidation_reason = replacement_reason
+                invalidated += 1
+        for item, case in validated:
+            row = by_case.get(case.id)
+            if row is None:
+                row = models.BusinessRequirementCaseLink(
+                    requirement_id=requirement_id, case_id=case.id,
+                    relation_type="final_output", source_ref="manual_visual_brief_linking",
+                )
+                db.add(row)
+                by_case[case.id] = row
+                created += 1
+            changed = (
+                not row.is_current or row.page_role != str(item["page_role"]).strip()
+                or row.sequence_index != item["sequence_index"]
+                or row.adoption_status != "adopted" or row.verification_status != "verified"
+                or row.reviewer != reviewer
+            )
+            row.page_role = str(item["page_role"]).strip()
+            row.sequence_index = item["sequence_index"]
+            row.adoption_status = "adopted"
+            row.adoption_reason = str(item.get("adoption_reason") or "").strip()
+            row.reviewer = reviewer
+            row.source_ref = "manual_visual_brief_linking"
+            row.verification_status = "verified"
+            row.verified_at = now
+            row.is_current = True
+            row.invalidated_at = None
+            row.invalidation_reason = ""
+            if changed and row.id is not None:
+                updated += 1
+        db.flush()
+        new_links = db.query(models.BusinessRequirementCaseLink).filter_by(
+            requirement_id=requirement_id, relation_type="final_output", is_current=True,
+            verification_status="verified", adoption_status="adopted",
+        ).order_by(models.BusinessRequirementCaseLink.sequence_index).all()
+        if len(new_links) != desired_count or [row.sequence_index for row in new_links] != list(range(1, desired_count + 1)):
+            raise ValueError("替换后的当前有效关系未形成唯一连续顺序")
+        _event(
+            db, requirement_id, "final_output_selection_replaced", reviewer,
+            ["is_current", "invalidated_at", "invalidation_reason", "sequence_index", "page_role"],
+            json.dumps({
+                "reason": replacement_reason,
+                "previous_links": previous_snapshot,
+                "selected_relation_ids": [row.id for row in new_links],
+                "selected_case_ids": [row.case_id for row in new_links],
+                "invalidated_relation_ids": [row.id for row in all_links if not row.is_current],
+            }, ensure_ascii=False, default=str),
+        )
+        db.commit()
+        return {"created": created, "updated": updated, "invalidated": invalidated,
+                "events": 1, "idempotent": False, "project_id": requirement.project_id,
+                "links": [serialize_link(row) for row in new_links]}
     except Exception:
         db.rollback()
         raise
@@ -534,6 +736,7 @@ def project_knowledge(db: Session, project_id: int) -> dict[str, Any]:
     links = [] if not requirement_ids else db.query(models.BusinessRequirementCaseLink).filter(
         models.BusinessRequirementCaseLink.requirement_id.in_(requirement_ids),
         models.BusinessRequirementCaseLink.verification_status == "verified",
+        models.BusinessRequirementCaseLink.is_current.is_(True),
     ).order_by(models.BusinessRequirementCaseLink.sequence_index, models.BusinessRequirementCaseLink.id).all()
     cases = []
     for link in links:

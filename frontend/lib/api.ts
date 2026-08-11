@@ -373,6 +373,30 @@ export interface RequirementCaseLink {
   source_ref: string;
   verification_status: "pending" | "verified" | "rejected";
   verified_at: string | null;
+  is_current: boolean;
+  invalidated_at: string | null;
+  invalidation_reason: string;
+}
+
+export interface HistoricalFinalOutputItem {
+  link: RequirementCaseLink;
+  case_id: number;
+  name: string;
+  filename: string;
+  image_url: string;
+  sha256: string;
+}
+
+export interface HistoricalFinalOutputState {
+  has_conflict: boolean;
+  current_count: number;
+  target_count: number | null;
+  batches: Array<{
+    batch_id: string;
+    created_at: string;
+    item_count: number;
+    items: HistoricalFinalOutputItem[];
+  }>;
 }
 
 export interface HistoricalCaseCandidate {
@@ -393,6 +417,7 @@ export interface HistoricalCandidatesResponse {
   candidate_count: number;
   unhashable_case_ids: number[];
   candidates: HistoricalCaseCandidate[];
+  final_output_state: HistoricalFinalOutputState;
 }
 
 export interface ProjectKnowledge {
@@ -882,6 +907,10 @@ export const api = {
     fetch(`/api/historical-linking/requirements/${requirementId}/submit`, {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
     }).then((r) => j<{ created: number; updated: number; events: number; idempotent: boolean; project_id: number | null; links: RequirementCaseLink[] }>(r)),
+  replaceHistoricalLinks: (requirementId: number, payload: Record<string, unknown>) =>
+    fetch(`/api/historical-linking/requirements/${requirementId}/replace`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+    }).then((r) => j<{ created: number; updated: number; invalidated: number; events: number; idempotent: boolean; project_id: number | null; links: RequirementCaseLink[] }>(r)),
   projectKnowledge: (projectId: number | string) =>
     fetch(`/api/projects/${projectId}/knowledge`, { cache: "no-store" })
       .then((r) => j<ProjectKnowledge>(r)),
