@@ -1,8 +1,33 @@
 """数据库连接与会话管理。"""
+import os
+from pathlib import Path
+
 from sqlalchemy import create_engine
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 from .config import DATABASE_URL
+
+
+def _require_existing_sqlite_database() -> None:
+    """Prevent production startup from silently creating an empty SQLite DB."""
+    required = os.getenv("REQUIRE_EXISTING_DATABASE", "false").lower() in {
+        "1", "true", "yes",
+    }
+    if not required or not DATABASE_URL.startswith("sqlite"):
+        return
+    database = make_url(DATABASE_URL).database
+    path = Path(database or "").expanduser()
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    if not path.is_file() or path.stat().st_size == 0:
+        raise RuntimeError(
+            f"生产数据库不存在或为空，已拒绝启动：{path}。"
+            "请恢复正确数据库或修正 DATABASE_URL。"
+        )
+
+
+_require_existing_sqlite_database()
 
 connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
 engine = create_engine(DATABASE_URL, connect_args=connect_args)
