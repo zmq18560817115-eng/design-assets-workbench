@@ -3,12 +3,11 @@
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
-import { api, BusinessRequirement, ProjectOut } from "@/lib/api";
+import { api, BusinessRequirement } from "@/lib/api";
 
 const required: Array<[keyof BusinessRequirement, string]> = [
   ["title", "需求标题"],
   ["raw_requirement", "飞书原需求"],
-  ["project_id", "对应项目"],
   ["product_category", "产品品类"],
   ["product_name", "产品名称"],
   ["channel", "投放渠道"],
@@ -52,28 +51,16 @@ function moduleText(values: string[]) {
 export default function RequirementDetailPage() {
   const { id } = useParams<{ id: string }>();
   const [item, setItem] = useState<BusinessRequirement | null>(null);
-  const [projects, setProjects] = useState<ProjectOut[]>([]);
-  const [projectsLoaded, setProjectsLoaded] = useState(false);
   const [message, setMessage] = useState("");
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     api.businessRequirement(id).then(setItem).catch((error) => setMessage(error.message));
-    api.projects()
-      .then(setProjects)
-      .catch((error) => setMessage(`项目列表读取失败：${error.message}`))
-      .finally(() => setProjectsLoaded(true));
   }, [id]);
 
   const missing = useMemo(
-    () => item ? required.filter(([key]) => {
-      if (key === "project_id") {
-        return !item.project_id
-          || (projectsLoaded && !projects.some((project) => project.id === item.project_id));
-      }
-      return !item[key];
-    }).map(([, label]) => label) : [],
-    [item, projects, projectsLoaded]
+    () => item ? required.filter(([key]) => !item[key]).map(([, label]) => label) : [],
+    [item]
   );
 
   if (!item) return <p>{message || "正在读取需求…"}</p>;
@@ -163,20 +150,6 @@ export default function RequirementDetailPage() {
         <p className="mt-2 text-gray-600">只需要核对下面的中文业务信息。没有依据的内容不要猜，可以暂时留空。</p>
 
         <div className="mt-6 grid gap-5 md:grid-cols-2">
-          <Field label="对应项目" required hint="请选择这条需求实际所属的业务项目">
-            <select
-              className="field"
-              value={item.project_id || ""}
-              disabled={confirmed || !projectsLoaded}
-              onChange={(event) => update("project_id", event.target.value ? Number(event.target.value) : null)}
-            >
-              <option value="">{projectsLoaded ? "请选择项目" : "正在读取项目…"}</option>
-              {projects.map((project) => <option key={project.id} value={project.id}>{project.name}</option>)}
-            </select>
-            {projectsLoaded && item.project_id && !projects.some((project) => project.id === item.project_id) && (
-              <p className="mt-2 text-sm text-amber-700">原来关联的项目已经无效，请重新选择项目并保存。</p>
-            )}
-          </Field>
           <Field label="产品品类" required>
             <input className="field" value={item.product_category} disabled={confirmed} onChange={(event) => update("product_category", event.target.value)} />
           </Field>

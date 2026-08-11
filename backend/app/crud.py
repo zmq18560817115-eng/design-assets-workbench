@@ -605,6 +605,9 @@ def create_business_requirement(
         },
     )
     db.add(requirement)
+    db.flush()
+    from . import business_requirement_review
+    business_requirement_review.ensure_project(db, requirement)
     db.commit()
     db.refresh(requirement)
     return requirement

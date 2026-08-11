@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from . import models
 
 REQUIRED = (
-    "title", "raw_requirement", "project_id", "product_category", "product_name",
+    "title", "raw_requirement", "product_category", "product_name",
     "channel", "content_purpose", "page_role", "canvas_ratio", "brief_source", "reviewer",
 )
 
@@ -21,6 +21,24 @@ def missing_fields(row: models.BusinessRequirement, reviewer: str = "") -> list[
         if value is None or (isinstance(value, str) and not value.strip()):
             missing.append(field)
     return missing
+
+
+def ensure_project(db: Session, row: models.BusinessRequirement) -> models.Project:
+    """Keep the internal project relation automatic and invisible to designers."""
+    project = db.get(models.Project, row.project_id) if row.project_id else None
+    if project:
+        return project
+    project = models.Project(
+        name=row.title,
+        description=f"由业务需求 #{row.id} 自动建立",
+        business_line=row.product_category or "",
+        status="active",
+        is_gold=False,
+    )
+    db.add(project)
+    db.flush()
+    row.project_id = project.id
+    return project
 
 
 def review(db: Session, row: models.BusinessRequirement, *, action: str, reviewer: str, notes: str = "") -> models.BusinessRequirement:
@@ -40,8 +58,7 @@ def review(db: Session, row: models.BusinessRequirement, *, action: str, reviewe
         conflict = sorted(required & forbidden)
         if conflict:
             raise ValueError(f"必需模块与禁止模块冲突: {conflict}")
-        if not db.get(models.Project, row.project_id):
-            raise ValueError("project_id 不存在")
+        ensure_project(db, row)
         row.status = "confirmed"
         row.confirmed_at = now
     else:

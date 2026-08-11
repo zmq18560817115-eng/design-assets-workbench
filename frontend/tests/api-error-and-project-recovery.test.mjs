@@ -13,9 +13,8 @@ test("API errors expose the backend detail instead of only the status code", () 
   assert.match(api, /throw new Error\(detail \|\|/);
 });
 
-test("requirement detail lets a designer recover an invalid project link", () => {
-  assert.match(page, /api\.projects\(\)/);
-  assert.match(page, /label="对应项目"/);
-  assert.match(page, /原来关联的项目已经无效，请重新选择项目并保存/);
-  assert.match(page, /projects\.some\(\(project\) => project\.id === item\.project_id\)/);
+test("requirement detail does not ask designers to manage internal project ids", () => {
+  assert.doesNotMatch(page, /label="对应项目"/);
+  assert.doesNotMatch(page, /api\.projects\(\)/);
+  assert.match(page, /<Tech label="项目ID"/);
 });
