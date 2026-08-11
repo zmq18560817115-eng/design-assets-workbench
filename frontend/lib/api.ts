@@ -782,6 +782,8 @@ export const api = {
   },
   companyCases: () =>
     fetch("/api/company-cases", { cache: "no-store" }).then((r) => j<CaseOut[]>(r)),
+  companyAssets: () =>
+    fetch("/api/company-assets", { cache: "no-store" }).then((r) => j<CaseOut[]>(r)),
   case: (id: number | string) =>
     fetch(`/api/cases/${id}`, { cache: "no-store" }).then((r) => j<CaseOut>(r)),
   updateCaseBusiness: (id: number | string, payload: CaseBusinessUpdate) =>

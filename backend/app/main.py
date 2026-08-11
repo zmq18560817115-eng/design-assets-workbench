@@ -1357,6 +1357,31 @@ def list_searchable_company_cases(db: Session = Depends(get_db)):
     return result
 
 
+@app.get("/api/company-assets", response_model=list[CaseOut])
+def list_all_company_assets(db: Session = Depends(get_db)):
+    """Designer-facing inventory: one representative case per company image."""
+    rows = (
+        db.query(models.Case)
+        .join(models.Image, models.Image.id == models.Case.image_id)
+        .filter(models.Image.source_type == "company_published")
+        .order_by(models.Image.id.desc(), models.Case.id.desc())
+        .all()
+    )
+    seen_image_ids: set[int] = set()
+    result = []
+    for case in rows:
+        if case.image_id in seen_image_ids:
+            continue
+        seen_image_ids.add(case.image_id)
+        item = crud.serialize_case(case)
+        try:
+            item["page_role"] = normalize_page_role(item.get("page_role"))
+        except ValueError:
+            item["page_role"] = "other"
+        result.append(item)
+    return result
+
+
 @app.get("/api/cases/{case_id}", response_model=CaseOut)
 def get_case(case_id: int, db: Session = Depends(get_db)):
     case = db.query(models.Case).filter(models.Case.id == case_id).first()
