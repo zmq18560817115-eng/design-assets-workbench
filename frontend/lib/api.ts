@@ -426,6 +426,7 @@ export interface FinalOutputPageRoleReviewItem {
   filename: string;
   image_url: string;
   sequence_index: number;
+  suggested_sequence_index: number;
   current_page_role: string;
   current_page_role_label: string;
   suggested_page_role: string;
@@ -437,6 +438,8 @@ export interface FinalOutputPageRoleReview {
   requirement: BusinessRequirement;
   item_count: number;
   needs_review: boolean;
+  sequence_needs_review: boolean;
+  sequence_issue: string;
   items: FinalOutputPageRoleReviewItem[];
 }
 

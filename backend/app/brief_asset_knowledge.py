@@ -462,8 +462,11 @@ def final_output_page_role_review(db: Session, requirement_id: int) -> dict[str,
     ).all()
     if not links:
         raise ValueError("该需求没有当前有效的已确认最终发布图片")
+    expected_sequences = list(range(1, len(links) + 1))
+    current_sequences = [link.sequence_index for link in links]
+    sequence_needs_review = current_sequences != expected_sequences
     items = []
-    for link in links:
+    for suggested_sequence, link in enumerate(links, 1):
         case = db.get(models.Case, link.case_id)
         if not case or not case.image:
             raise ValueError(f"关系{link.id}无法追溯到Case和图片")
@@ -476,6 +479,7 @@ def final_output_page_role_review(db: Session, requirement_id: int) -> dict[str,
             "filename": case.image.filename,
             "image_url": case.image.url,
             "sequence_index": link.sequence_index,
+            "suggested_sequence_index": suggested_sequence,
             "current_page_role": link.page_role or "",
             "current_page_role_label": PAGE_ROLE_LABELS.get(link.page_role or "", link.page_role or "待确认"),
             "suggested_page_role": suggestion,
@@ -485,7 +489,15 @@ def final_output_page_role_review(db: Session, requirement_id: int) -> dict[str,
     return {
         "requirement": crud.serialize_business_requirement(requirement),
         "item_count": len(items),
-        "needs_review": any(item["current_page_role"] == "other" for item in items),
+        "needs_review": sequence_needs_review or any(
+            not item["current_page_role"] or item["current_page_role"] == "other"
+            for item in items
+        ),
+        "sequence_needs_review": sequence_needs_review,
+        "sequence_issue": (
+            f"当前顺序为{current_sequences}，必须修正为{expected_sequences}"
+            if sequence_needs_review else ""
+        ),
         "items": items,
     }
 
@@ -515,6 +527,7 @@ def confirm_final_output_page_roles(
     reviewer: str,
     confirmation: bool,
     notes: str = "",
+    correction_reason: str = "",
 ) -> dict[str, Any]:
     requirement = db.get(models.BusinessRequirement, requirement_id)
     if not requirement or requirement.status != "confirmed":
@@ -535,6 +548,16 @@ def confirm_final_output_page_roles(
     submitted_ids = [int(item.get("relation_id") or 0) for item in items]
     if len(submitted_ids) != len(set(submitted_ids)) or set(submitted_ids) != set(active_by_id):
         raise ValueError("必须且只能提交该需求全部当前有效最终图片")
+    submitted_sequences = [int(item.get("sequence_index") or 0) for item in items]
+    if sorted(submitted_sequences) != list(range(1, len(active) + 1)):
+        raise ValueError("图片顺序必须从1开始、连续且唯一")
+    sequence_changed = any(
+        active_by_id[int(item["relation_id"])].sequence_index != int(item["sequence_index"])
+        for item in items
+    )
+    correction_reason = correction_reason.strip()
+    if sequence_changed and not correction_reason:
+        raise ValueError("修正图片顺序时必须填写修正原因")
     roles: list[str] = []
     for item in items:
         role = str(item.get("page_role") or "").strip()
@@ -547,6 +570,7 @@ def confirm_final_output_page_roles(
         raise ValueError("多图项目不能全部选择其他")
     unchanged = all(
         active_by_id[int(item["relation_id"])].page_role == str(item["page_role"]).strip()
+        and active_by_id[int(item["relation_id"])].sequence_index == int(item["sequence_index"])
         and active_by_id[int(item["relation_id"])].reviewer == reviewer
         for item in items
     )
@@ -562,20 +586,37 @@ def confirm_final_output_page_roles(
         for item in items:
             row = active_by_id[int(item["relation_id"])]
             new_role = str(item["page_role"]).strip()
-            if row.page_role == new_role and row.reviewer == reviewer:
+            new_sequence = int(item["sequence_index"])
+            if (
+                row.page_role == new_role
+                and row.sequence_index == new_sequence
+                and row.reviewer == reviewer
+            ):
                 continue
             previous_role = row.page_role or ""
+            previous_sequence = row.sequence_index
+            changed_fields = []
+            if previous_role != new_role:
+                changed_fields.append("page_role")
+            if previous_sequence != new_sequence:
+                changed_fields.append("sequence_index")
             row.page_role = new_role
+            row.sequence_index = new_sequence
             row.reviewer = reviewer
             row.updated_at = now
             _event(
-                db, requirement_id, "final_output_page_role_confirmed", reviewer,
-                ["page_role"],
+                db, requirement_id,
+                "final_output_sequence_and_page_role_confirmed" if sequence_changed
+                else "final_output_page_role_confirmed",
+                reviewer, changed_fields,
                 json.dumps({
                     "relation_id": row.id,
+                    "previous_sequence_index": previous_sequence,
+                    "new_sequence_index": new_sequence,
                     "previous_page_role": previous_role,
                     "new_page_role": new_role,
                     "other_reason": str(item.get("other_reason") or "").strip(),
+                    "correction_reason": correction_reason,
                     "reviewed_at": now.isoformat(),
                     "notes": notes.strip(),
                 }, ensure_ascii=False),

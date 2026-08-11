@@ -334,9 +334,9 @@ class BriefAssetKnowledgeTest(unittest.TestCase):
         self.assertEqual(review["item_count"], 3)
         self.assertNotIn(old.id, [item["relation_id"] for item in review["items"]])
         items = [
-            {"relation_id": review["items"][0]["relation_id"], "page_role": "cover_hook", "other_reason": ""},
-            {"relation_id": review["items"][1]["relation_id"], "page_role": "product_display", "other_reason": ""},
-            {"relation_id": review["items"][2]["relation_id"], "page_role": "conclusion", "other_reason": ""},
+            {"relation_id": review["items"][0]["relation_id"], "page_role": "cover_hook", "sequence_index": 1, "other_reason": ""},
+            {"relation_id": review["items"][1]["relation_id"], "page_role": "product_display", "sequence_index": 2, "other_reason": ""},
+            {"relation_id": review["items"][2]["relation_id"], "page_role": "conclusion", "sequence_index": 3, "other_reason": ""},
         ]
         for invalid, reviewer, confirmation in (
             ([{**item, "page_role": "other", "other_reason": ""} for item in items], "张茗淇", True),
@@ -375,6 +375,61 @@ class BriefAssetKnowledgeTest(unittest.TestCase):
             requirement_id=2, action="final_output_page_role_confirmed",
         ).count(), event_count)
 
+    def test_role_review_can_atomically_fix_sequence_gap(self):
+        self.requirement.id = 4
+        self.requirement.status = "confirmed"
+        self.requirement.product_category = "lanolin"
+        self.company_case.product_category = "lanolin"
+        cases = [self.company_case, *self._company_cases(2, "sequence-review")]
+        for sequence, case in zip((1, 2, 4), cases):
+            self.db.add(models.BusinessRequirementCaseLink(
+                requirement_id=4, case_id=case.id, relation_type="final_output",
+                page_role="other", sequence_index=sequence, adoption_status="adopted",
+                reviewer="张茗淇", verification_status="verified",
+                verified_at=dt.datetime(2026, 1, 1), is_current=True,
+            ))
+        self.db.commit()
+        review = service.final_output_page_role_review(self.db, 4)
+        self.assertTrue(review["sequence_needs_review"])
+        self.assertEqual(
+            [item["suggested_sequence_index"] for item in review["items"]],
+            [1, 2, 3],
+        )
+        items = [{
+            "relation_id": item["relation_id"],
+            "page_role": "cover_hook" if index == 1 else "parameter_comparison",
+            "sequence_index": index,
+            "other_reason": "",
+        } for index, item in enumerate(review["items"], 1)]
+        invalid = [{**item, "sequence_index": 1} for item in items]
+        with self.assertRaisesRegex(ValueError, "连续且唯一"):
+            service.confirm_final_output_page_roles(
+                self.db, 4, invalid, "张茗淇", True, correction_reason="修正顺序",
+            )
+        result = service.confirm_final_output_page_roles(
+            self.db, 4, items, "张茗淇", True,
+            correction_reason="修正历史顺序缺口",
+        )
+        self.assertEqual(result["updated"], 3)
+        self.assertEqual([row.sequence_index for row in self.db.query(
+            models.BusinessRequirementCaseLink,
+        ).filter_by(requirement_id=4, is_current=True).order_by(
+            models.BusinessRequirementCaseLink.sequence_index,
+        )], [1, 2, 3])
+        event_count = self.db.query(models.BusinessRequirementReviewEvent).filter_by(
+            requirement_id=4,
+            action="final_output_sequence_and_page_role_confirmed",
+        ).count()
+        repeated = service.confirm_final_output_page_roles(
+            self.db, 4, items, "张茗淇", True,
+            correction_reason="修正历史顺序缺口",
+        )
+        self.assertTrue(repeated["idempotent"])
+        self.assertEqual(self.db.query(models.BusinessRequirementReviewEvent).filter_by(
+            requirement_id=4,
+            action="final_output_sequence_and_page_role_confirmed",
+        ).count(), event_count)
+
     def test_page_role_review_route_is_general_and_chinese_knowledge_label(self):
         self.requirement.id = 5
         self.requirement.status = "confirmed"
@@ -397,7 +452,7 @@ class BriefAssetKnowledgeTest(unittest.TestCase):
         self.assertEqual(response.json()["item_count"], 1)
         saved = client.post("/api/historical-linking/requirements/5/page-role-review", json={
             "reviewer": "张茗淇", "confirmation": True, "notes": "核对完成",
-            "items": [{"relation_id": link.id, "page_role": "cover_hook", "other_reason": ""}],
+            "items": [{"relation_id": link.id, "page_role": "cover_hook", "sequence_index": 1, "other_reason": ""}],
         })
         self.assertEqual(saved.status_code, 200)
         markdown = service.knowledge_markdown(service.project_knowledge(self.db, self.project.id))

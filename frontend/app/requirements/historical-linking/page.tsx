@@ -36,7 +36,7 @@ type Selection = {
   other_reason: string;
 };
 
-type RoleDraft = { page_role: string; other_reason: string };
+type RoleDraft = { page_role: string; other_reason: string; sequence_index: number };
 
 export default function HistoricalLinkingPage() {
   const [requirements, setRequirements] = useState<BusinessRequirement[]>([]);
@@ -60,6 +60,7 @@ export default function HistoricalLinkingPage() {
   const [roleReviewer, setRoleReviewer] = useState("张茗淇");
   const [roleConfirmed, setRoleConfirmed] = useState(false);
   const [roleNotes, setRoleNotes] = useState("");
+  const [roleCorrectionReason, setRoleCorrectionReason] = useState("");
   const [roleSubmitting, setRoleSubmitting] = useState(false);
   const [roleMessage, setRoleMessage] = useState("");
 
@@ -86,22 +87,32 @@ export default function HistoricalLinkingPage() {
     setRoleDrafts({});
     setRoleConfirmed(false);
     setRoleNotes("");
+    setRoleCorrectionReason("");
     setRoleMessage("");
     api.historicalLinkingCandidates(activeId).then(async (response) => {
       setData(response);
-      const needsRoleReview = response.final_output_state.batches
+      const currentFinalItems = response.final_output_state.batches
         .flatMap((batch) => batch.items)
-        .some((item) => item.link.is_current
+        .filter((item) => item.link.is_current
           && item.link.verification_status === "verified"
-          && item.link.adoption_status === "adopted"
-          && (!item.link.page_role || item.link.page_role === "other"));
+          && item.link.adoption_status === "adopted");
+      const hasSequenceGap = currentFinalItems
+        .map((item) => item.link.sequence_index)
+        .sort((a, b) => Number(a) - Number(b))
+        .some((value, index) => value !== index + 1);
+      const needsRoleReview = hasSequenceGap || currentFinalItems
+        .some((item) => !item.link.page_role || item.link.page_role === "other");
       if (needsRoleReview) {
         const review = await api.finalOutputPageRoleReview(activeId);
         setRoleReview(review);
         setRoleDrafts(Object.fromEntries(review.items.map((item) => [item.relation_id, {
           page_role: "",
           other_reason: "",
+          sequence_index: item.suggested_sequence_index,
         }])));
+        if (review.sequence_needs_review) {
+          setRoleCorrectionReason("修正历史关联中的图片顺序缺口，并完成最终发布图片页面角色确认。");
+        }
       }
     }).catch((cause) => setError(cause.message));
   }, [activeId]);
@@ -217,7 +228,11 @@ export default function HistoricalLinkingPage() {
       const draft = roleDrafts[item.relation_id];
       return Boolean(draft?.page_role) && (draft.page_role !== "other" || Boolean(draft.other_reason.trim()));
     })
-    && !(roleReview!.items.length > 1 && roleReview!.items.every((item) => roleDrafts[item.relation_id]?.page_role === "other"));
+    && !(roleReview!.items.length > 1 && roleReview!.items.every((item) => roleDrafts[item.relation_id]?.page_role === "other"))
+    && roleReview!.items.map((item) => roleDrafts[item.relation_id]?.sequence_index)
+      .sort((a, b) => Number(a) - Number(b))
+      .every((value, index) => value === index + 1)
+    && (!roleReview!.sequence_needs_review || Boolean(roleCorrectionReason.trim()));
 
   async function submitRoleReview() {
     if (!activeId || !roleReviewComplete || !roleReviewer.trim() || !roleConfirmed || !roleReview) return;
@@ -229,10 +244,12 @@ export default function HistoricalLinkingPage() {
         reviewer: roleReviewer,
         confirmation: roleConfirmed,
         notes: roleNotes,
+        correction_reason: roleCorrectionReason,
         items: roleReview.items.map((item) => ({
           relation_id: item.relation_id,
           page_role: roleDrafts[item.relation_id].page_role,
           other_reason: roleDrafts[item.relation_id].other_reason,
+          sequence_index: roleDrafts[item.relation_id].sequence_index,
         })),
       });
       setRoleMessage(result.idempotent ? "页面角色已经确认，本次没有重复写入。" : `已确认 ${result.updated} 张图片的页面角色。`);
@@ -278,7 +295,7 @@ export default function HistoricalLinkingPage() {
           <h2 className="mt-1 text-2xl font-bold">逐张核对最终发布图片的业务角色</h2>
           <p className="mt-2 text-gray-700">这里只显示需求2、3、9当前有效的最终发布图片。系统建议仅供参考，不会自动写入数据库，也不会替代人工选择。</p>
           <div className="mt-6 grid gap-5 lg:grid-cols-2">{roleReview.items.map((item) => {
-            const draft = roleDrafts[item.relation_id] || { page_role: "", other_reason: "" };
+            const draft = roleDrafts[item.relation_id] || { page_role: "", other_reason: "", sequence_index: item.suggested_sequence_index };
             return <article key={item.relation_id} className="overflow-hidden rounded-2xl border border-amber-200 bg-white">
               <button type="button" onClick={() => setZoom({
                 sha256: "", canonical_case_id: item.case_id, canonical_reason: "当前有效最终发布图片",
@@ -292,6 +309,10 @@ export default function HistoricalLinkingPage() {
               <div className="space-y-4 p-5">
                 <div className="grid gap-2 text-sm sm:grid-cols-2"><span><b>顺序：</b>{item.sequence_index}</span><span><b>Case ID：</b>{item.case_id}</span><span className="break-all sm:col-span-2"><b>文件名：</b>{item.filename}</span><span><b>当前角色：</b>{item.current_page_role_label}</span></div>
                 <div className="rounded-xl bg-blue-50 p-3 text-sm"><b>系统建议：{item.suggested_page_role_label}</b><p className="mt-1 text-gray-600">依据：{item.suggestion_basis}</p></div>
+                {roleReview.sequence_needs_review && <div className="rounded-xl bg-orange-50 p-3 text-sm"><b>系统顺序建议：第{item.suggested_sequence_index}张</b><p className="mt-1 text-gray-600">建议仅供参考，不会自动保存。</p></div>}
+                {roleReview.sequence_needs_review && <label className="block font-semibold">人工调整顺序
+                  <input type="number" min={1} max={roleReview.item_count} value={draft.sequence_index} onChange={(event) => updateRoleDraft(item.relation_id, { sequence_index: Number(event.target.value) })} className="mt-2 w-full rounded-xl border border-line px-4 py-3 font-normal" />
+                </label>}
                 <label className="block font-semibold">人工选择页面角色
                   <select value={draft.page_role} onChange={(event) => updateRoleDraft(item.relation_id, { page_role: event.target.value, other_reason: event.target.value === "other" ? draft.other_reason : "" })} className="mt-2 w-full rounded-xl border border-line px-4 py-3 font-normal">
                     <option value="">请选择（必填）</option>
@@ -306,11 +327,12 @@ export default function HistoricalLinkingPage() {
           })}</div>
           <div className="mt-6 rounded-2xl bg-white p-5">
             <h3 className="text-lg font-bold">提交前角色汇总</h3>
-            <div className="mt-3 grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-3">{roleReview.items.map((item) => <div key={item.relation_id} className="rounded-lg bg-canvas p-3">第{item.sequence_index}张 · Case {item.case_id}<br/><b>{PAGE_ROLES.find((role) => role[1] === roleDrafts[item.relation_id]?.page_role)?.[0] || "尚未选择"}</b></div>)}</div>
+            <div className="mt-3 grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-3">{roleReview.items.slice().sort((a, b) => (roleDrafts[a.relation_id]?.sequence_index || 0) - (roleDrafts[b.relation_id]?.sequence_index || 0)).map((item) => <div key={item.relation_id} className="rounded-lg bg-canvas p-3">第{roleDrafts[item.relation_id]?.sequence_index || "?"}张 · Case {item.case_id}<br/><b>{PAGE_ROLES.find((role) => role[1] === roleDrafts[item.relation_id]?.page_role)?.[0] || "尚未选择"}</b></div>)}</div>
             {!roleReviewComplete && <p className="mt-4 font-semibold text-red-600">请逐张选择角色；多图项目不能全部选择“其他”，选择“其他”必须说明原因。</p>}
             <label className="mt-5 block font-semibold">审核人<input value={roleReviewer} onChange={(event) => setRoleReviewer(event.target.value)} className="mt-2 block w-full rounded-xl border border-line px-4 py-3 sm:w-80" /></label>
+            {roleReview.sequence_needs_review && <label className="mt-4 block font-semibold">修正原因（必填）<input value={roleCorrectionReason} onChange={(event) => { setRoleCorrectionReason(event.target.value); setRoleConfirmed(false); }} className="mt-2 block w-full rounded-xl border border-line px-4 py-3" /></label>}
             <label className="mt-4 block font-semibold">审核备注（选填）<input value={roleNotes} onChange={(event) => setRoleNotes(event.target.value)} className="mt-2 block w-full rounded-xl border border-line px-4 py-3" /></label>
-            <label className="mt-5 flex items-start gap-3 text-lg"><input type="checkbox" checked={roleConfirmed} onChange={(event) => setRoleConfirmed(event.target.checked)} className="mt-1 h-5 w-5"/><span>已核对图片内容与真实Brief。</span></label>
+            <label className="mt-5 flex items-start gap-3 text-lg"><input type="checkbox" checked={roleConfirmed} onChange={(event) => setRoleConfirmed(event.target.checked)} className="mt-1 h-5 w-5"/><span>已核对图片顺序、内容和真实Brief。</span></label>
             {roleMessage && <p className="mt-4 text-emerald-700">{roleMessage}</p>}
             <button type="button" onClick={submitRoleReview} disabled={roleSubmitting || !roleReviewComplete || !roleReviewer.trim() || !roleConfirmed} className="mt-5 rounded-xl bg-ink px-6 py-3 font-semibold text-white disabled:cursor-not-allowed disabled:opacity-40">{roleSubmitting ? "正在保存…" : "确认页面角色"}</button>
           </div>

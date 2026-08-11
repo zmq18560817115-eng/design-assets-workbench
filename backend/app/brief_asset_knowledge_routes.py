@@ -62,6 +62,7 @@ class HistoricalLinkReplace(BaseModel):
 class FinalOutputPageRoleItem(BaseModel):
     relation_id: int = Field(ge=1)
     page_role: str = Field(min_length=1)
+    sequence_index: int = Field(ge=1)
     other_reason: str = ""
 
 
@@ -70,6 +71,7 @@ class FinalOutputPageRoleReviewSubmit(BaseModel):
     reviewer: str = Field(min_length=1)
     confirmation: bool
     notes: str = ""
+    correction_reason: str = ""
 
 
 async def _file_payload(file: UploadFile, mapping_json: str) -> tuple[bytes, dict[str, str]]:
@@ -233,6 +235,7 @@ def submit_final_output_page_role_review(
             payload.reviewer,
             payload.confirmation,
             payload.notes,
+            payload.correction_reason,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
