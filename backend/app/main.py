@@ -62,6 +62,8 @@ from .schemas import (
     LayoutDirectionSetOut,
     LayoutDirectionFeedbackCreate,
     LayoutDirectionFeedbackOut,
+    DesignVerdictCreate,
+    DesignVerdictOut,
     BatchReviewInput,
     BatchCategorizeInput,
     BatchCategorySuggestionInput,
@@ -823,6 +825,62 @@ def match_business_requirement(
     if not requirement:
         raise HTTPException(status_code=404, detail="业务需求不存在")
     return crud.match_business_requirement(db, requirement)
+
+
+@app.post(
+    "/api/business-requirements/{requirement_id}/verdicts",
+    response_model=DesignVerdictOut,
+)
+def create_requirement_verdict(
+    requirement_id: int,
+    payload: DesignVerdictCreate,
+    db: Session = Depends(get_db),
+):
+    """记录一条设计师作品判定（append-only，作为训练判官的标签地基）。"""
+    requirement = db.get(models.BusinessRequirement, requirement_id)
+    if not requirement:
+        raise HTTPException(status_code=404, detail="业务需求不存在")
+    verdict = crud.create_design_verdict(db, requirement, payload)
+    return crud.serialize_design_verdict(verdict)
+
+
+@app.get(
+    "/api/business-requirements/{requirement_id}/verdicts",
+    response_model=list[DesignVerdictOut],
+)
+def list_requirement_verdicts(
+    requirement_id: int,
+    db: Session = Depends(get_db),
+):
+    if not db.get(models.BusinessRequirement, requirement_id):
+        raise HTTPException(status_code=404, detail="业务需求不存在")
+    return [
+        crud.serialize_design_verdict(item)
+        for item in db.query(models.DesignVerdict)
+        .filter(models.DesignVerdict.requirement_id == requirement_id)
+        .order_by(models.DesignVerdict.created_at.desc(), models.DesignVerdict.id.desc())
+        .all()
+    ]
+
+
+@app.get("/api/design-verdicts")
+def list_all_design_verdicts(
+    overall: str = "",
+    db: Session = Depends(get_db),
+):
+    """导出全部作品判定——积累中的训练标签集。可按 overall 结论筛选。"""
+    query = db.query(models.DesignVerdict)
+    if overall:
+        query = query.filter(models.DesignVerdict.overall == overall)
+    rows = query.order_by(models.DesignVerdict.id.desc()).all()
+    counts: dict[str, int] = {}
+    for row in rows:
+        counts[row.overall] = counts.get(row.overall, 0) + 1
+    return {
+        "total": len(rows),
+        "counts_by_overall": counts,
+        "verdicts": [crud.serialize_design_verdict(row) for row in rows],
+    }
 
 
 @app.post("/api/business-requirements/{requirement_id}/layout-search")

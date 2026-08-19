@@ -1192,6 +1192,58 @@ def serialize_layout_direction_feedback(
     }
 
 
+def create_design_verdict(db: Session, requirement, payload) -> models.DesignVerdict:
+    """记录一条设计师作品判定（append-only，训练标签地基）。"""
+    verdict = models.DesignVerdict(
+        requirement_id=requirement.id,
+        reviewer=payload.reviewer.strip(),
+        overall=payload.overall,
+        layout_quality=payload.layout_quality,
+        color_quality=payload.color_quality,
+        issues=json.dumps(payload.issues, ensure_ascii=False),
+        suggestions=payload.suggestions,
+        work_blueprint_json=(
+            json.dumps(payload.work_blueprint, ensure_ascii=False)
+            if payload.work_blueprint is not None
+            else ""
+        ),
+        system_report_json=(
+            json.dumps(payload.system_report, ensure_ascii=False)
+            if payload.system_report is not None
+            else ""
+        ),
+    )
+    db.add(verdict)
+    db.commit()
+    db.refresh(verdict)
+    return verdict
+
+
+def _loads_or_none(value):
+    if not value:
+        return None
+    try:
+        return json.loads(value)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+
+
+def serialize_design_verdict(verdict: models.DesignVerdict) -> dict:
+    return {
+        "id": verdict.id,
+        "requirement_id": verdict.requirement_id,
+        "reviewer": verdict.reviewer,
+        "overall": verdict.overall,
+        "layout_quality": verdict.layout_quality or "",
+        "color_quality": verdict.color_quality or "",
+        "issues": _json_list(verdict.issues),
+        "suggestions": verdict.suggestions or "",
+        "work_blueprint": _loads_or_none(verdict.work_blueprint_json),
+        "system_report": _loads_or_none(verdict.system_report_json),
+        "created_at": verdict.created_at,
+    }
+
+
 def create_case_from_analysis(
     db: Session,
     image: models.Image,
