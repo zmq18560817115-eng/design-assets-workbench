@@ -781,6 +781,24 @@ class LayoutDirectionFeedbackOut(LayoutDirectionFeedbackCreate):
     created_at: dt.datetime
 
 
+class DesignVerdictCreate(BaseModel):
+    reviewer: str = Field(min_length=1, max_length=120)
+    overall: Literal["meets", "needs_revision", "rejected"]
+    layout_quality: Literal["", "good", "acceptable", "poor"] = ""
+    color_quality: Literal["", "good", "acceptable", "poor"] = ""
+    issues: list[str] = Field(default_factory=list)
+    suggestions: str = ""
+    # 被评作品的蓝图快照与当时的 L1/L2 自动判定（来自 /evaluate，可选透传）。
+    work_blueprint: dict | None = None
+    system_report: dict | None = None
+
+
+class DesignVerdictOut(DesignVerdictCreate):
+    id: int
+    requirement_id: int
+    created_at: dt.datetime
+
+
 class CaseReviewInput(BaseModel):
     reviewer: str
     trust_status: Literal[

@@ -778,6 +778,36 @@ class LayoutDirectionFeedback(Base):
     created_at = Column(DateTime, default=dt.datetime.utcnow)
 
 
+class DesignVerdict(Base):
+    """Append-only 设计师作品判定：作品×需求 的结构化人工评判。
+
+    这是"训练判官(L4)"的标签地基——每条 = 一个训练样本：作品特征(蓝图快照) +
+    人工结论(是否达标/排版·配色评级/问题/建议) + 当时系统自动判定(L1/L2)。
+    将来"人 vs 系统在哪不一致"就是监督信号。绝不覆盖、只追加。
+    """
+
+    __tablename__ = "design_verdicts"
+
+    id = Column(Integer, primary_key=True, index=True)
+    requirement_id = Column(
+        Integer,
+        ForeignKey("business_requirements.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    reviewer = Column(String, nullable=False, index=True)
+    # 是否满足业务需求：meets / needs_revision / rejected
+    overall = Column(String, nullable=False, index=True)
+    # 排版、配色的人工评级：good / acceptable / poor / ""(未评)
+    layout_quality = Column(String, default="")
+    color_quality = Column(String, default="")
+    issues = Column(Text, default="[]")          # 结构化问题标签
+    suggestions = Column(Text, default="")       # 修改建议(自由文本)
+    work_blueprint_json = Column(Text, default="")   # 被评作品的蓝图快照(特征)
+    system_report_json = Column(Text, default="")    # 当时的 L1/L2 自动判定
+    created_at = Column(DateTime, default=dt.datetime.utcnow)
+
+
 class Project(Base):
     """A curated business project grouping cases and golden-standard assets."""
 
